@@ -1,5 +1,5 @@
 {
-  "name": "miniplayer",
+  "name": "@lmctl-ai/miniplayer",
   "version": "2.0.0",
   "description": "One-shot language model runner and response classifier",
   "type": "module",
@@ -27,5 +27,14 @@
   "bugs": {
     "url": "https://github.com/lmctl-ai/miniplayer/issues"
   },
-  "homepage": "https://github.com/lmctl-ai/miniplayer#readme"
+  "homepage": "https://github.com/lmctl-ai/miniplayer#readme",
+  "files": [
+    "bin",
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
+  "publishConfig": {
+    "access": "public"
+  }
 }
