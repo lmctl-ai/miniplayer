@@ -1,5 +1,7 @@
 # miniplayer
 
+Documentation: [Quick reference](https://www.lmctl.com/tools/miniplayer/) · [LLM skill](https://www.lmctl.com/tools/miniplayer/skill.html) · [Guide](https://www.lmctl.com/tools/miniplayer/guide.html) · [Reference](https://www.lmctl.com/tools/miniplayer/reference.html)
+
 `miniplayer` is a fast, lightweight Node 20+ CLI harness for language models built on one core principle:
 **PROMPT IN, TEXT OUT**. It has no concept of skills or autonomous tool dependencies; it does not depend
 on LLM provider tool-calling support, so it works reliably with weak local models (such as `ollama/qwen2.5:14b`
