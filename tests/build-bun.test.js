@@ -24,7 +24,14 @@ test('ALL_TARGETS defines all 5 cross-compilation targets with correct names', (
   }
 });
 
-test('findBun locates a valid bun executable', () => {
+function bunAvailable() {
+  try { return Boolean(findBun()); } catch { return false; }
+}
+const canBuildLinuxX64 = bunAvailable() && process.platform === 'linux' && process.arch === 'x64';
+const skipBun = bunAvailable() ? false : 'bun is not installed (optional release tooling)';
+const skipBuild = canBuildLinuxX64 ? false : 'needs bun on a linux-x64 host to build and run the standalone binary';
+
+test('findBun locates a valid bun executable', { skip: skipBun }, () => {
   const bun = findBun();
   assert.ok(bun && existsSync(bun), `bun executable must exist: ${bun}`);
   const version = execFileSync(bun, ['--version'], { encoding: 'utf8' }).trim();
@@ -39,7 +46,7 @@ test('resolveBuildMetadata derives version and git information', () => {
   assert.equal(typeof meta.gitSha, 'string');
 });
 
-test('buildTargets builds linux-x64 standalone binary and creates SHA256SUMS', { timeout: 30000 }, async () => {
+test('buildTargets builds linux-x64 standalone binary and creates SHA256SUMS', { timeout: 30000, skip: skipBuild }, async () => {
   const outdir = mkdtempSync(join(tmpdir(), 'miniplayer-build-test-'));
   try {
     const linuxTarget = ALL_TARGETS.filter(t => t.id === 'linux-x64');

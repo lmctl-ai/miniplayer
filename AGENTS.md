@@ -4,6 +4,10 @@ Welcome to `miniplayer`. This repository provides a fast, minimal Node 20+ ESM h
 
 Miniplayer has no concept of skills or autonomous tool dependencies; it does not depend on provider tool-calling support, ensuring reliable operation even with weak local models (such as `ollama/qwen2.5:14b`). In the `lmscript`-driven setting, the orchestrator script decides everything: it runs deterministic recipes, tools, and probes, feeding structured output directly into the prompt. Miniplayer serves as an interpreter and classifier.
 
+## Durable memory
+
+Project knowledge lives in `durable-memory/`. Start at `durable-memory/index.md`, then open only the relevant chapters (`overview-build-status.md` covers build, test, CI and status). Markdown only, one h1 per note, no emoji, no secrets.
+
 ## Core Architecture & Design Principles
 
 1. **Pure One-Shot Execution (`run`, `classify`)**:
