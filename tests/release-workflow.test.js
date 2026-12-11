@@ -361,7 +361,7 @@ test('verifyReleaseTagTarget: tag at another commit -> aborts', () => {
   }
 });
 
-test('lookup fault with exit 128 (inject via a fake git) -> aborts and gh is never called', () => {
+test('lookup fault with exit 128 (inject via a fake git) -> aborts and gh is never called', { skip: process.platform === 'win32' && 'fake git is a POSIX shell script (spawnSync cannot run it on Windows)' }, () => {
   const repo = createTestGitRepo();
   try {
     // 1. Tag points to shaB
@@ -473,7 +473,7 @@ test('verifyReleaseTagTarget: remote lookup fault -> aborts', () => {
   }
 });
 
-test('mutation check: restoring || true swallows lookup fault and fails safety check', () => {
+test('mutation check: restoring || true swallows lookup fault and fails safety check', { skip: process.platform === 'win32' && 'fake git is a POSIX shell script (spawnSync cannot run it on Windows)' }, () => {
   const repo = createTestGitRepo();
   try {
     const fakeBinDir = join(repo.tmp, 'fake-bin');
