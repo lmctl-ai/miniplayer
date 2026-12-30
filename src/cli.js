@@ -11,8 +11,8 @@ import { generateMock, isMockRecord, mockRecord } from './mock.js';
 import { generateFromSelection } from './pool.js';
 import { buildInitialSystemPrompt } from './prompt-builder.js';
 import { compactSessionContext } from './compaction.js';
-import { randomUUID } from 'node:crypto';
-import { SessionStore, sessionHome, historyMessages } from './session-store.js';
+import { assistantMessage, contextEntries, failedAssistantMessage, modelRef, toModelMessages } from './messages.js';
+import { Transcript, listSessions, sessionsDirectory } from './transcript.js';
 import { resolveVersionDisplay } from './version.js';
 
 export const WRAP_UP_PROMPT =
@@ -25,6 +25,7 @@ export const HELP = `Usage:
   miniplayer classify -m <selector> [--file <path>]
   miniplayer models [--routed] [--source openrouter|litellm] [--provider <name>] [--max-input-price <number>] [--json]
   miniplayer providers [--json]
+  miniplayer sessions [--json]
   miniplayer --version
   miniplayer --help
 
@@ -268,52 +269,47 @@ async function runCommand(args, io, runtime, preloadedPrompt) {
 
   const records = await runtime.loadCatalog();
 
-  let stored;
+  let transcript;
   if (options.session) {
-    const store = new SessionStore(sessionHome(runtime.env));
-    const session = options.session === 'new' ? store.create(process.cwd(), options.model) : store.load(options.session);
-    if (session.cwd !== process.cwd()) throw new MiniplayerError(`session ${session.id} belongs to ${session.cwd}, not ${process.cwd()}`);
-    stored = { store, session, release: store.lock(session.id) };
+    const directory = sessionsDirectory(runtime.env);
+    transcript = options.session === 'new'
+      ? Transcript.create({ directory, cwd: process.cwd() })
+      : Transcript.open({ directory, id: options.session, cwd: process.cwd() });
   }
-  let providerResult;
+  const release = await transcript?.lock();
   let text;
   try {
-    const startedAt = new Date().toISOString();
-    text = await generateFromSelection({
-      explicitSelector: options.model,
-      config,
-      records,
-      prompt,
-      ...(stored ? { messages: [...historyMessages(stored.session), { role: 'user', content: prompt }] } : {}),
-      system: systemPrompt,
+    const startedAt = Date.now();
+    let used;
+    transcript?.appendMessage({ role: 'user', content: [{ type: 'text', text: prompt }] });
+    const call = {
+      // Without -m, a resumed session stays on the model it last used.
+      explicitSelector: options.model ?? transcript?.entries.filter((entry) => entry.type === 'model_change').map((entry) => `${entry.provider}/${entry.modelId}`).at(-1),
+      config, records, prompt, system: systemPrompt,
       tools: {}, // pure run: NO tools
-      env: runtime.env,
-      random: runtime.random,
-      generate: runtime.generate,
-      debug: runtime.debug,
-      warn: runtime.warn,
-      cwd: process.cwd(),
-      onResult: value => { providerResult = value; },
-    });
-    if (stored) {
-      const record = providerResult?.record;
-      const result = providerResult?.result;
-      const model = result?.response?.modelId ?? record?.vendor_model_id ?? record?.gateway_id ?? record?.source_model_id ?? options.model;
-      const usage = result?.totalUsage ?? result?.usage;
-      const nativeResponseId = result?.response?.id ?? result?.response?.requestId;
-      const turn = { responseId: randomUUID(), startedAt, completedAt: new Date().toISOString(), status: 'complete',
-        input: { text: prompt }, output: { text },
-        ...(nativeResponseId ? { nativeResponseId: String(nativeResponseId) } : {}),
-        ...(record?.provider ? { provider: record.provider } : {}), ...(model ? { model } : {}), ...(usage ? { usage } : {}),
-        ...(providerResult?.usageConvention ? { usageConvention: providerResult.usageConvention } : {}),
-        ...(providerResult?.cacheWriteInputTokens !== undefined ? { cacheWriteInputTokens: providerResult.cacheWriteInputTokens } : {}) };
-      stored.store.save({ ...stored.session, ...(record?.provider ? { provider: record.provider } : {}), ...(model ? { model } : {}),
-        updatedAt: turn.completedAt, turns: [...stored.session.turns, turn] });
+      env: runtime.env, random: runtime.random, debug: runtime.debug, warn: runtime.warn, cwd: process.cwd(),
+      generate: async (input) => {
+        used = { record: input.record };
+        const messages = transcript && toModelMessages(contextEntries(transcript.activePath()).map((item) => item.message), { record: input.record, tools: false });
+        return runtime.generate({ ...input, ...(messages ? { messages } : {}), onResult: (value) => { used.result = value.result; } });
+      },
+    };
+    try {
+      text = await generateFromSelection(call);
+    } catch (error) {
+      if (transcript && used) transcript.appendMessage(failedAssistantMessage(used.record, { message: error.message }));
+      throw error;
     }
-  } finally { stored?.release(); }
-  if (options.json) io.stdout.write(`${JSON.stringify({ sessionId: stored.session.id, text })}\n`);
+    if (transcript) {
+      const { provider, model } = modelRef(used.record);
+      const last = transcript.entries.filter((entry) => entry.type === 'model_change').at(-1);
+      if (last?.provider !== provider || last?.modelId !== model) transcript.append('model_change', { provider, modelId: model });
+      transcript.appendMessage(assistantMessage({ ...used.result, text }, used.record, startedAt));
+    }
+  } finally { release?.(); }
+  if (options.json) io.stdout.write(`${JSON.stringify({ sessionId: transcript.id, text })}\n`);
   else io.stdout.write(text);
-  if (stored && !options.json) io.stderr.write(`session: ${stored.session.id}\n`);
+  if (transcript && !options.json) io.stderr.write(`session: ${transcript.id}\n`);
 
   if (shouldWrapUp) {
     try {
@@ -663,6 +659,18 @@ async function providersCommand(args, io, runtime) {
   return 0;
 }
 
+function sessionsCommand(args, io, runtime) {
+  const unknown = args.find((arg) => arg !== '--json');
+  if (unknown) throw new MiniplayerError(`Unknown option for sessions: ${unknown}`);
+  const sessions = listSessions({ directory: sessionsDirectory(runtime.env), cwd: process.cwd() });
+  if (args.length > 0) io.stdout.write(`${JSON.stringify(sessions)}\n`);
+  else {
+    const rows = sessions.map((s) => [s.id, s.time, s.model, s.messages, s.firstMessage.replace(/\s+/g, ' ').slice(0, 80)].map(formatCell).join('\t'));
+    io.stdout.write(`${['id\ttime\tmodel\tmessages\tfirst_message', ...rows].join('\n')}\n`);
+  }
+  return 0;
+}
+
 async function classifyCommand(args, io, runtime) {
   const options = parseClassifyArgs(args);
   const config = await runtime.loadConfig(undefined, runtime.env);
@@ -750,6 +758,7 @@ export async function execute(args, io, dependencies = {}) {
   if (command === 'run') return runCommand(commandArgs, io, runtime);
   if (command === 'models') return modelsCommand(commandArgs, io, runtime);
   if (command === 'providers') return providersCommand(commandArgs, io, runtime);
+  if (command === 'sessions') return sessionsCommand(commandArgs, io, runtime);
   if (command === 'classify') return classifyCommand(commandArgs, io, runtime);
   throw new MiniplayerError(`Unknown command: ${command}`);
 }

@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 
 import { loadCatalog } from '../src/catalog.js';
+import { readSessions } from './helpers.js';
 import { MiniplayerError } from '../src/errors.js';
 import { main } from '../src/index.js';
 
@@ -172,34 +173,49 @@ test('run --session new|<id> continues one conversation across separate one-shot
   const dependencies = {
     loadConfig: async () => ({}), loadCatalog: async () => records,
     env: { OPENROUTER_API_KEY: 'key', MINIPLAYER_HOME: home },
-    generate: async ({ prompt, messages }) => {
-      seen.push(messages);
+    generate: async ({ prompt, messages, record }) => {
+      seen.push({ messages, id: record.miniplayer.id });
       const numbers = (messages ?? [{ role: 'user', content: prompt }]).filter(m => m.role === 'user').map(m => Number(m.content));
       return String(numbers.reduce((a, b) => a + b, 0));
     },
   };
+  const run = async (...args) => {
+    const io = memoryIo();
+    const code = await main(['run', ...args], io, dependencies);
+    return { code, ...io.output() };
+  };
   try {
-    const first = memoryIo();
-    assert.equal(await main(['run', '-m', 'openrouter/vendor/fast', '--session', 'new', '--json', '7'], first, dependencies), 0);
-    const { sessionId, text } = JSON.parse(first.output().stdout);
+    const first = await run('-m', 'openrouter/vendor/fast', '--session', 'new', '--json', '7');
+    assert.equal(first.code, 0, first.stderr);
+    const { sessionId, text } = JSON.parse(first.stdout);
     assert.equal(text, '7');
-    assert.match(sessionId, /^[a-f0-9-]{36}$/);
+    assert.match(sessionId, /^[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9-]{21}$/);
 
-    const second = memoryIo();
-    assert.equal(await main(['run', '-m', 'openrouter/vendor/fast', '--session', sessionId, '--json', '5'], second, dependencies), 0);
-    assert.deepEqual(JSON.parse(second.output().stdout), { sessionId, text: '12' });
-    assert.deepEqual(seen.at(-1), [{ role: 'user', content: '7' }, { role: 'assistant', content: '7' }, { role: 'user', content: '5' }]);
+    const second = await run('--session', sessionId, '--json', '5');
+    assert.deepEqual(JSON.parse(second.stdout), { sessionId, text: '12' });
+    assert.deepEqual(seen.at(-1).messages, [{ role: 'user', content: '7' }, { role: 'assistant', content: '7' }, { role: 'user', content: '5' }]);
+    assert.equal(seen.at(-1).id, 'openrouter/vendor/fast', 'without -m a resumed session keeps its model');
 
-    const plain = memoryIo();
-    assert.equal(await main(['run', '-m', 'openrouter/vendor/fast', '--session', sessionId, '1'], plain, dependencies), 0);
-    assert.equal(plain.output().stdout, '13');
-    assert.equal(plain.output().stderr, `session: ${sessionId}\n`);
+    const plain = await run('-m', 'openrouter/vendor/fast', '--session', sessionId, '1');
+    assert.equal(plain.stdout, '13');
+    assert.equal(plain.stderr, `session: ${sessionId}\n`);
 
-    const missing = memoryIo();
-    assert.equal(await main(['run', '-m', 'openrouter/vendor/fast', '--session', '00000000-0000-4000-8000-000000000000', '1'], missing, dependencies), 1);
-    assert.match(missing.output().stderr, /does not exist/);
-    const stateless = memoryIo();
-    assert.equal(await main(['run', '-m', 'openrouter/vendor/fast', '--json', '3'], stateless, dependencies), 1);
-    assert.match(stateless.output().stderr, /--json requires --session/);
+    const [stored] = readSessions(home);
+    assert.deepEqual(stored.entries.map((entry) => entry.message?.role ?? entry.type), ['user', 'model_change', 'assistant', 'user', 'assistant', 'user', 'assistant']);
+
+    const listed = memoryIo();
+    assert.equal(await main(['sessions', '--json'], listed, dependencies), 0);
+    const [session] = JSON.parse(listed.output().stdout);
+    assert.deepEqual({ ...session, time: null }, { id: sessionId, time: null, model: 'openrouter/vendor/fast', messages: 6, firstMessage: '7' });
+    const table = memoryIo();
+    assert.equal(await main(['sessions'], table, dependencies), 0);
+    assert.match(table.output().stdout, new RegExp(`^id\\ttime\\tmodel\\tmessages\\tfirst_message\\n${sessionId}\\t.*\\topenrouter/vendor/fast\\t6\\t7\\n$`));
+
+    const missing = await run('-m', 'openrouter/vendor/fast', '--session', '00000000-0000-4000-8000-000000000000', '1');
+    assert.equal(missing.code, 1);
+    assert.match(missing.stderr, /does not exist/);
+    const stateless = await run('-m', 'openrouter/vendor/fast', '--json', '3');
+    assert.equal(stateless.code, 1);
+    assert.match(stateless.stderr, /--json requires --session/);
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
