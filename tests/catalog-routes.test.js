@@ -1,5 +1,6 @@
 // Catalog routes: lmprice's `miniplayer` column ({id, provider, model, sdk, base_url, key_env})
 // drives selector resolution and provider routing with zero config; records without it have no route.
+import './isolate.js';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';

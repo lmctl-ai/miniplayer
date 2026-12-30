@@ -69,8 +69,9 @@ npm test
 ```
 
 `tests/helpers.js` has the shared fakes: catalog records, an OpenAI-compatible server, an ACP client. `mock/Tools` is a model
-that calls the tools given in the prompt as JSON (`[{"name": "read", "input": {"path": "x"}}]`). `scripts/test.js` points
-`MINIPLAYER_HOME` at a temporary directory; set it yourself when running one test file directly.
+that calls the tools given in the prompt as JSON (`[{"name": "read", "input": {"path": "x"}}]`). Every test file imports
+`tests/isolate.js` first (a test checks this), so running one file directly uses a temporary home, session store and
+config, never yours.
 
 ## Adding a Tool to Configuration
 

@@ -1,3 +1,4 @@
+import './isolate.js';
 import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync, existsSync, mkdtempSync, rmSync, mkdirSync, copyFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';

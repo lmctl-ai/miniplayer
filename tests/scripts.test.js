@@ -1,5 +1,6 @@
+import './isolate.js';
 import assert from 'node:assert/strict';
-import { statSync } from 'node:fs';
+import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -32,4 +33,11 @@ test('live-check.mjs rejects an unknown member', () => {
   const result = spawnSync(process.execPath, [liveCheck, 'nosuch'], { encoding: 'utf8' });
   assert.equal(result.status, 2);
   assert.match(result.stderr, /unknown member: nosuch/);
+});
+
+test('every test file isolates itself from the developer\'s sessions and config before anything else', () => {
+  const directory = new URL('./', import.meta.url);
+  for (const name of readdirSync(directory).filter((file) => file.endsWith('.test.js'))) {
+    assert.equal(/^import .*$/m.exec(readFileSync(new URL(name, directory), 'utf8'))?.[0], "import './isolate.js';", name);
+  }
 });

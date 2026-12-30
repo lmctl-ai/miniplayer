@@ -1,3 +1,4 @@
+import './isolate.js';
 import assert from 'node:assert/strict';
 import { statSync } from 'node:fs';
 import { PassThrough } from 'node:stream';
