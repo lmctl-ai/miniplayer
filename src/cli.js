@@ -359,7 +359,7 @@ async function chatCommand(args, io, runtime) {
   }
 
   if (terminated) return 143;
-  if (used && (options.wrapUp ?? agent.config.wrapUp !== false)) {
+  if (used && (options.wrapUp ?? agent.config.wrapUp ?? agent.config.durableMemory)) {
     await wrapUp(agent, io, (event) => { if (event.type === 'tool_call') onEvent(event); });
   }
   if (used) io.stderr.write(`session: ${transcript.id}\n`);

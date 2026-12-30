@@ -45,7 +45,7 @@ test('a turn writes a file, edits it in three places, and stores the calls intac
   assert.equal(readFileSync(join(cwd, 'f'), 'utf8'), '1\n2\n3\n');
   assert.deepEqual(roles(session()), ['system', 'user', 'assistant', 'toolResult', 'assistant', 'toolResult', 'assistant']);
   const [system, , , , second] = session().messages;
-  assert.equal(system.content, 'S');
+  assert.equal(system.sections.preamble, 'S');
   assert.deepEqual(system.toolsAdded.map((tool) => tool.name), ['read', 'bash', 'edit', 'write']);
   assert.deepEqual(second.content[0].arguments, { path: 'f', edits });
   assert.equal(second.stopReason, 'toolUse');
@@ -180,7 +180,7 @@ test('changes to the prompt and the tools are recorded as patches', async (t) =>
   await resume({ system: 'T', permissions: 'read-only' }).turn('z');
   const systems = session().messages.filter((message) => message.role === 'system');
   assert.equal(systems.length, 2, 'an unchanged prompt is not repeated');
-  assert.equal(systems[1].content, 'T');
+  assert.equal(systems[1].sections.preamble, 'T');
   assert.deepEqual(systems[1].toolsRemoved, [{ name: 'bash' }, { name: 'edit' }, { name: 'write' }]);
   assert.equal(requests[2].system, 'T');
 });
@@ -219,7 +219,7 @@ test('a long session is summarised, and the summary is updated the next time', a
   assert.match(last[0].content, new RegExp(`^The conversation history before this point was compacted.*summary ${summaries.length}`, 's'));
   assert.match(last.at(-1).content, /question 8/);
   const compaction = session().entries.find((entry) => entry.type === 'compaction');
-  assert.equal(compaction.systemMessage.content, 'S');
+  assert.equal(compaction.systemMessage.sections.preamble, 'S');
   assert.ok(compaction.tokensBefore > 500 && compaction.usage && compaction.firstKeptEntryId);
   await resume().turn('after');
   assert.doesNotMatch(JSON.stringify(requests.at(-1).messages), /question 1 /);

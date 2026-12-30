@@ -100,7 +100,7 @@ export function currentSystem(path) {
   const messages = [...(at < 0 ? [] : [path[at].systemMessage]), ...path.slice(at + 1).map((entry) => entry.message).filter((message) => message?.role === 'system')];
   const system = { content: '', sections: {}, tools: [] };
   for (const message of messages) {
-    system.content = contentText(message.content) || system.content;
+    system.content = [system.content, contentText(message.content)].filter(Boolean).join('\n\n');
     for (const [name, value] of Object.entries(message.sections ?? {})) {
       if (value === null) delete system.sections[name];
       else system.sections[name] = value;
@@ -119,10 +119,9 @@ export function systemPatch(current, wanted) {
   const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
   const toolsAdded = wanted.tools.filter((tool) => !current.tools.some((known) => same(known, tool)));
   const toolsRemoved = current.tools.filter((tool) => !wanted.tools.some(({ name }) => name === tool.name)).map(({ name }) => ({ name }));
-  const content = wanted.content && wanted.content !== current.content ? wanted.content : '';
-  if (!content && !Object.keys(sections).length && !toolsAdded.length && !toolsRemoved.length) return null;
+  if (!Object.keys(sections).length && !toolsAdded.length && !toolsRemoved.length) return null;
   return {
-    role: 'system', content, ...(Object.keys(sections).length ? { sections } : {}),
+    role: 'system', content: '', ...(Object.keys(sections).length ? { sections } : {}),
     ...(toolsAdded.length ? { toolsAdded } : {}), ...(toolsRemoved.length ? { toolsRemoved } : {}),
   };
 }

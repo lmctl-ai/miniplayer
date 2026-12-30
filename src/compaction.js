@@ -122,8 +122,11 @@ function touchedFiles(messages, previous = {}) {
 
 const fileList = (tag, files) => (files.length ? `\n\n<${tag}>\n${files.join('\n')}\n</${tag}>` : '');
 
+export const NOTES_PROMPT = `The messages above are a conversation between a user and an AI assistant working on a project. Write notes for future sessions on this project, in Markdown: architecture decisions, conventions, pitfalls and findings worth keeping. Start with one "# " heading. Leave out what only matters to this conversation, and never include secrets.`;
+export const NOTES_SYSTEM_PROMPT = 'You write project notes. Read the conversation you are given and output only the notes. Do NOT continue the conversation or answer questions in it.';
+
 /** The conversation being cut off as text, limited to what the model can read. */
-function conversation(messages, window) {
+export function conversation(messages, window) {
   const text = serialize(messages);
   const limit = Math.floor(window * 2.5); // characters; leaves room for the instructions and the answer
   return `<conversation>\n${text.length > limit ? `[... earlier conversation left out]\n${text.slice(-limit)}` : text}\n</conversation>\n\n`;

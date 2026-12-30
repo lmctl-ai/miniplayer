@@ -76,7 +76,7 @@ export const bash = {
     required: ['command'],
   },
   snippet: 'Execute bash commands (ls, grep, find, etc.)',
-  guidelines: [],
+  guidelines: ['You can inspect MINIPLAYER_* environment variables for current model and session details.'],
   async execute({ command, timeout = DEFAULT_TIMEOUT_SECONDS }, { cwd, env = process.env, signal, maxBytes = MAX_BYTES }) {
     if (!Number.isFinite(timeout) || timeout <= 0) throw new Error('Invalid timeout: must be a finite number of seconds');
     if (timeout > MAX_TIMEOUT_SECONDS) throw new Error(`Invalid timeout: maximum is ${MAX_TIMEOUT_SECONDS} seconds`);

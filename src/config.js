@@ -112,11 +112,10 @@ export async function loadConfig(filePath, env = process.env) {
     const external = (config.tools ?? []).map((item) => parseToolConfigItem(item).name);
     validatePermissions(config.permissions, [...BUILT_IN_TOOL_NAMES, ...external], `Config ${resolvedPath}`);
   }
-  if (config.wrapUp !== undefined && typeof config.wrapUp !== 'boolean') {
-    throw new MiniplayerError(`Config ${resolvedPath} field "wrapUp" must be a boolean`);
-  }
-  if (config.contextFiles !== undefined && typeof config.contextFiles !== 'boolean') {
-    throw new MiniplayerError(`Config ${resolvedPath} field "contextFiles" must be a boolean`);
+  for (const field of ['wrapUp', 'contextFiles', 'durableMemory']) {
+    if (config[field] !== undefined && typeof config[field] !== 'boolean') {
+      throw new MiniplayerError(`Config ${resolvedPath} field "${field}" must be a boolean`);
+    }
   }
   if (config.compact !== undefined) {
     if (!config.compact || typeof config.compact !== 'object' || Array.isArray(config.compact)) {

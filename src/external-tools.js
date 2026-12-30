@@ -210,6 +210,13 @@ export function createExternalTools(toolsConfig) {
     parameters,
     snippet: spec.brief || `run \`${spec.command}\` with args`,
     guidelines: [],
+    /** What the tool prints for `--list`, if it knows that option. */
+    async outline({ cwd, env }) {
+      try {
+        const { exit_code: code, stdout } = await executeExternalTool({ command: spec.command, args: ['--list'], cwd, env, signal: AbortSignal.timeout(3000) });
+        return code === 0 ? stdout.trim().split('\n').filter(Boolean).slice(0, 25).map((line) => line.slice(0, 300)).join('\n') : '';
+      } catch { return ''; }
+    },
     async execute({ args, stdin }, { cwd, env, signal, maxResultBytes = Infinity }) {
       const result = await executeExternalTool({ command: spec.command, args, stdin, cwd, env, signal });
       let text = JSON.stringify(result);

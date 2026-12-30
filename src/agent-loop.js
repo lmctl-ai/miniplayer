@@ -1,13 +1,14 @@
 // One conversation: every command that talks to a model goes through Agent.turn(). It makes one model step at a
 // time, writes each message to the transcript before acting on it, and is the only place that runs tools.
-import { compactionLimits, contextTokens, contextWindow, findCut, summarize } from './compaction.js';
+import { NOTES_PROMPT, NOTES_SYSTEM_PROMPT, compactionLimits, contextTokens, contextWindow, conversation, findCut, summarize } from './compaction.js';
 import { configPath } from './config.js';
+import { loadContextFiles, loadMemoryIndex, promptSections } from './context.js';
 import { MiniplayerError } from './errors.js';
 import { assistantMessage, contextEntries, currentSystem, failedAssistantMessage, modelRef, systemPatch, toModelMessages } from './messages.js';
+import { writeSessionNotes } from './notes.js';
 import { createPolicy } from './permissions.js';
 import { isMockRecord } from './mock.js';
 import { createExecutionPlan, generateFromSelection } from './pool.js';
-import { buildInitialSystemPrompt } from './prompt-builder.js';
 import { generateStep } from './providers.js';
 import { createRedactor } from './redact.js';
 import { createTools, toolArguments } from './tools/index.js';
@@ -60,7 +61,8 @@ export class Agent {
     // Without a usable model this throws the reason, before anything is written.
     if (plan.candidates.length === 0) await this.select(plan);
     let { record } = plan.candidates[0];
-    await this.syncSystem(record);
+    await this.loadContext();
+    this.syncSystem(record);
     this.transcript.appendMessage({ role: 'user', content: [{ type: 'text', text }] });
     this.compactionFailed = false;
     const maxSteps = this.config.maxSteps ?? DEFAULT_MAX_STEPS;
@@ -81,7 +83,7 @@ export class Agent {
       }
       const { provider, model, id } = modelRef(record);
       if (this.transcript.lastModel !== id) this.transcript.append('model_change', { provider, modelId: model });
-      await this.syncSystem(record);
+      this.syncSystem(record);
       const reply = this.uniqueCallIds(assistantMessage(result, record, startedAt));
       this.transcript.appendMessage(reply);
       const answer = contentText(reply.content);
@@ -133,19 +135,31 @@ export class Agent {
     return [];
   }
 
-  /** What this model is told: `content` or `sections`, the declared tools, and the text of it all. */
-  async systemFor(record) {
+  /** Read the files the prompt is made of. Done at the start of every turn, so edits to them are picked up. */
+  async loadContext() {
+    if (this.bare || this.system !== undefined) return;
+    const options = { cwd: this.cwd, env: this.runtime.env, warn: this.runtime.warn };
+    this.files = this.contextFiles ?? this.config.contextFiles ?? true
+      ? [...await loadContextFiles(options), ...(this.config.durableMemory ? await loadMemoryIndex(options) : [])] : [];
+    this.outlines ??= Object.fromEntries(await Promise.all(this.tools.filter((tool) => tool.outline && this.policy.allowed(tool.name))
+      .map(async (tool) => [tool.name, await tool.outline(options)])).then((list) => list.filter(([, outline]) => outline)));
+  }
+
+  /** What this model is told: the prompt sections, the declared tools, and the prompt as one text. */
+  systemFor(record) {
     const tools = this.toolsFor(record);
-    const content = this.bare || this.system !== undefined ? this.system ?? '' : this.prompt ??= await buildInitialSystemPrompt({
-      cwd: this.cwd, toolsConfig: this.tools.length ? this.config.tools : [], env: this.runtime.env, warn: this.runtime.warn,
-      includeContextFiles: this.contextFiles ?? this.config.contextFiles !== false,
-    });
-    return { content, sections: {}, tools: tools.map(({ name, description, parameters }) => ({ name, description, parameters })), text: content };
+    const sections = this.bare || this.system !== undefined
+      ? (this.system ? { preamble: this.system } : {})
+      : promptSections({ cwd: this.cwd, tools, record, files: this.files, outlines: this.outlines });
+    return {
+      sections, tools: tools.map(({ name, description, parameters }) => ({ name, description, parameters })),
+      text: Object.values(sections).join('\n\n'),
+    };
   }
 
   /** Write down what changed about the prompt and tools since they were last written. */
-  async syncSystem(record) {
-    const patch = systemPatch(currentSystem(this.transcript.activePath()), await this.systemFor(record));
+  syncSystem(record) {
+    const patch = systemPatch(currentSystem(this.transcript.activePath()), this.systemFor(record));
     if (patch) this.transcript.appendMessage(patch);
   }
 
@@ -154,8 +168,8 @@ export class Agent {
     return generate({ config: this.config, env: this.runtime.env, timeoutMs: this.timeoutMs, ...options });
   }
 
-  async request(record, prompt, signal) {
-    const { text, tools } = await this.systemFor(record);
+  request(record, prompt, signal) {
+    const { text, tools } = this.systemFor(record);
     return this.generate({
       record, prompt, tools, signal,
       ...(text ? { system: text } : {}),
@@ -221,7 +235,7 @@ export class Agent {
     const window = contextWindow(id, record, this.config);
     const { threshold, keep } = compactionLimits(window, this.config.compact);
     const items = this.items();
-    const { text, tools } = await this.systemFor(record);
+    const { text, tools } = this.systemFor(record);
     const promptChars = text.length + JSON.stringify(tools).length;
     if (this.compactionFailed || contextTokens(items, promptChars) <= threshold) return;
     await this.compact({ items, cut: findCut(items, keep), window, plan, signal });
@@ -263,13 +277,27 @@ export class Agent {
         ...fields, tokensBefore, fromHook: false,
         systemMessage: { role: 'system', content: system.content, sections: system.sections, ...(system.tools.length ? { toolsAdded: system.tools } : {}), timestamp: Date.now() },
       });
-      this.runtime.info?.(`[compacted: ${tokensBefore} -> ${contextTokens(this.items())} tokens]`);
+      const notes = await this.writeNotes(items.slice(0, cut), window, ask);
+      this.runtime.info?.(`[compacted: ${tokensBefore} -> ${contextTokens(this.items())} tokens${notes ? `, notes: ${notes}` : ''}]`);
       return true;
     } catch (error) {
       signal?.throwIfAborted();
       this.compactionFailed = true;
       this.runtime.warn?.(`Compaction failed: ${this.redact(String(error.message))}; continuing with the full context`);
       return false;
+    }
+  }
+
+  /** With `durableMemory`, keep what the project should remember from the part that was cut. */
+  async writeNotes(items, window, ask) {
+    if (!this.config.durableMemory || !this.policy.allowed('write')) return undefined;
+    try {
+      const reply = await ask({ system: NOTES_SYSTEM_PROMPT, prompt: `${conversation(items.map((item) => item.message), window)}${NOTES_PROMPT}` });
+      const text = contentText(reply.content).trim();
+      return text ? await writeSessionNotes(this.cwd, this.redact(text)) : undefined;
+    } catch (error) {
+      this.runtime.warn?.(`Could not write session notes: ${this.redact(String(error.message))}`);
+      return undefined;
     }
   }
 }

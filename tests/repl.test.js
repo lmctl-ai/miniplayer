@@ -106,7 +106,7 @@ test('SIGTERM stops a running tool and records the turn', { skip: process.platfo
 
 test('REPL chat loop processes user messages, /help, and /exit with wrap-up', async () => {
   const io = scriptedIo(['hello world', '/help', '/exit'], { isTTY: true });
-  const exitCode = await main(['chat', '-m', 'mock/Echo'], io);
+  const exitCode = await main(['chat', '-m', 'mock/Echo', '--wrapup'], io);
 
   assert.equal(exitCode, 0);
   const { stdout } = io.output();
@@ -129,7 +129,7 @@ test('REPL config wrapUp: false disables wrap-up on exit', async () => {
   const io = scriptedIo(['test message', '/exit'], { isTTY: true });
   const prompts = [];
   const exitCode = await main(['chat', '-m', 'ollama/test'], io, {
-    loadConfig: async () => ({ wrapUp: false }), loadCatalog: async () => [routed('ollama/test')],
+    loadConfig: async () => ({ wrapUp: false, durableMemory: true }), loadCatalog: async () => [routed('ollama/test')],
     generate: async ({ prompt }) => { prompts.push(prompt); return 'ok'; },
   });
 
@@ -139,7 +139,7 @@ test('REPL config wrapUp: false disables wrap-up on exit', async () => {
 
 test('REPL wrap-up failure prints 1 line to stderr and never blocks exit', async () => {
   const io = scriptedIo(['test message', '/exit'], { isTTY: true });
-  const exitCode = await main(['chat', '-m', 'ollama/test'], io, {
+  const exitCode = await main(['chat', '-m', 'ollama/test', '--wrapup'], io, {
     loadCatalog: async () => [routed('ollama/test')],
     loadConfig: async () => ({}),
     generate: async ({ prompt }) => {

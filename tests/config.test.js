@@ -106,6 +106,14 @@ test('tools validation enforces strings or tool objects', async () => {
 
 
 
+test('on/off settings must be booleans', async (t) => {
+  const path = join(tempDir(t), 'c.json');
+  for (const field of ['wrapUp', 'contextFiles', 'durableMemory']) {
+    writeFileSync(path, JSON.stringify({ [field]: 'yes' }));
+    await assert.rejects(loadConfig(path), new RegExp(`field "${field}" must be a boolean`));
+  }
+});
+
 test('maxSteps and contextWindow are validated', async (t) => {
   const path = join(tempDir(t), 'c.json');
   const load = (config) => { writeFileSync(path, JSON.stringify(config)); return loadConfig(path); };
