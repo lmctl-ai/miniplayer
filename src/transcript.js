@@ -164,12 +164,18 @@ function processStart(pid) {
       const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
       return stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19];
     }
-    if (process.platform === 'darwin') return execFileSync('ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim() || null;
+    // ps writes local time in the caller's language, and two processes must get the same text.
+    if (process.platform === 'darwin') return execFileSync('ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' } }).trim() || null;
   } catch { /* unknown */ }
   return null;
 }
 
-function isAlive({ pid, start }) {
+/** The lock field for that time. macOS locks from before it was fixed to UTC have `start`, which cannot be compared. */
+const startField = () => (process.platform === 'darwin' ? 'startUtc' : 'start');
+
+function isAlive(owner) {
+  const { pid } = owner;
+  const start = owner[startField()];
   try { process.kill(pid, 0); } catch (error) { if (error.code !== 'EPERM') return false; }
   const current = processStart(pid);
   return !start || !current || current === start;
@@ -221,7 +227,7 @@ function removeStale(path, text, mine) {
 }
 
 async function acquireLock(path, id) {
-  const mine = JSON.stringify({ pid: process.pid, start: processStart(process.pid), nonce: randomUUID() });
+  const mine = JSON.stringify({ pid: process.pid, [startField()]: processStart(process.pid), nonce: randomUUID() });
   const deadline = Date.now() + LOCK_WAIT_MS;
   for (;;) {
     if (createLock(path, mine)) break;

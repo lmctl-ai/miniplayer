@@ -197,6 +197,30 @@ test('a takeover waits for a live takeover and survives one that crashed', { tim
   assert.deepEqual(readdirSync(dirname(session.path)), [basename(session.path)], 'no lock files left behind');
 });
 
+// Runs the macOS code wherever ps knows `lstart`; on Linux that is procps, not the BSD ps of a Mac.
+test('on macOS a live owner is recognised across time zones, and by locks written before that', { skip: !['linux', 'darwin'].includes(process.platform) }, async (t) => {
+  const { create } = setup(t);
+  const session = create();
+  session.appendMessage(user('hi'));
+  const { platform } = process;
+  const zone = process.env.TZ;
+  Object.defineProperty(process, 'platform', { value: 'darwin' });
+  t.after(() => {
+    Object.defineProperty(process, 'platform', { value: platform });
+    if (zone === undefined) delete process.env.TZ; else process.env.TZ = zone;
+  });
+  process.env.TZ = 'Asia/Tokyo';
+  const release = await session.lock();
+  assert.ok(JSON.parse(readFileSync(`${session.path}.lock`, 'utf8')).startUtc);
+  process.env.TZ = 'America/New_York';
+  await assert.rejects(session.lock(), /is busy/);
+  release();
+  writeFileSync(`${session.path}.lock`, JSON.stringify({ pid: process.pid, start: 'Thu Jan  1 09:00:00 1970' }));
+  await assert.rejects(session.lock(), /is busy/);
+  writeFileSync(`${session.path}.lock`, JSON.stringify({ pid: process.pid, startUtc: 'Thu Jan  1 00:00:00 1970' }));
+  (await session.lock())();
+});
+
 test('a session file deleted while the session is open is written again in full', (t) => {
   const directory = mkdtempSync(join(tmpdir(), 'miniplayer-deleted-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
