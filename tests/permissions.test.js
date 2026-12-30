@@ -90,3 +90,8 @@ test('a permissions mistake in the config is an error, never a silent default', 
   ]) await assert.rejects(load({ permissions }), message);
   await assert.rejects(load({ tools: [{ name: 'bash', command: 'x' }] }), /"bash" is a built-in tool/);
 });
+
+test('a new path may be many directories deep', async () => {
+  const deep = join(tmpdir(), 'missing', ...Array(60).fill('d'), 'f');
+  assert.equal(await resolveToolPath(deep, tmpdir()), join(realpathSync(tmpdir()), 'missing', ...Array(60).fill('d'), 'f'));
+});

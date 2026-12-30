@@ -322,7 +322,7 @@ test('ACP reports text and tool calls as they happen, and an interrupted call as
   const { sessionId } = await agent.handle('session/new', { cwd, mcpServers: [] });
   await agent.handle('session/prompt', prompt(sessionId, 'go'));
   assert.deepEqual(updates.map(update => [update.sessionUpdate, update.kind ?? update.status ?? update.content.text]),
-    [['agent_message_chunk', 'Looking.'], ['tool_call', 'read'], ['tool_call_update', 'failed'], ['agent_message_chunk', 'done']]);
+    [['agent_message_chunk', 'Looking.'], ['tool_call', 'read'], ['tool_call_update', 'failed'], ['agent_message_chunk', '\n\ndone']]);
   agent.loaded.get(sessionId).transcript.appendMessage({ role: 'assistant', content: [{ type: 'toolCall', id: 'x', name: 'bash', arguments: {} }], stopReason: 'toolUse' });
   updates.length = 0;
   const next = connect();

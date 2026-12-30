@@ -258,3 +258,12 @@ test('a session file is private and holds no request settings', { skip: process.
   await turn('one');
   assert.doesNotMatch(readFileSync(session().path, 'utf8'), /apiKey|api_key/i);
 });
+
+test('a model that was offered no tools cannot run one', async (t) => {
+  const { cwd, turn, session, requests } = setup(t, [calls(['write', { path: 'f', content: 'x' }]), 'ok'],
+    { records: [routed('ollama/test', { capabilities: { supports_function_calling: false } })] });
+  assert.equal(await turn('go'), 'ok');
+  assert.deepEqual(requests[0].tools, []);
+  assert.match(results(session())[0].content[0].text, /was not offered to this model/);
+  assert.throws(() => readFileSync(join(cwd, 'f')), /ENOENT/);
+});

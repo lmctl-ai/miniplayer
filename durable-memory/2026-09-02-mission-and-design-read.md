@@ -1,6 +1,6 @@
 # miniplayer — mission & design phase state (2026-09-02)
 
-## Mission (from math meta-lead, /home/mma/repos/egtry-books-math/math.lmctl:Lead)
+## Mission (from math meta-lead, egtry-books-math/math.lmctl:Lead)
 
 Build **miniplayer**, a lightweight opencode:
 - One-shot prompt only — NO session resume, NO tool calls.
@@ -95,7 +95,7 @@ lmbee #128 --miniplayer-verify. Confirmed CLI contract: stdout = one JSON line, 
 3. README: clarify bare vs prefixed selector forms, document pool/default/exit codes.
 4. Tests for pool/failover/exhaustion/-m-bypass + new mappings.
 
-lmauto teamfile (for replies): /home/mma/repos/lmauto/lmauto.lmctl.
+lmauto teamfile (for replies): lmauto/lmauto.lmctl.
 
 ## Pool build COMPLETE (2026-09-12, Coder, HEAD 91e6846)
 

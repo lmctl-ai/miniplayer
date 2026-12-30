@@ -5,15 +5,21 @@ import { basename, dirname, join } from 'node:path';
 
 import { configPath } from './config.js';
 import { modelRef } from './messages.js';
+import { isInside } from './tools/paths.js';
 
 export const MAX_CONTEXT_FILE_BYTES = 32 * 1024;
 const CONTEXT_FILE_NAMES = ['AGENTS.override.md', 'AGENTS.md', 'CLAUDE.md']; // the first one found in a directory counts
 
-/** The start of a text file, or null when there is no such file. */
-async function readCapped(path) {
+/**
+ * The start of a text file, or null when there is no such file. A project can ship a symlink to any file, so one that
+ * leaves its directory is only followed where `mayRead` allows it.
+ */
+async function readCapped(path, mayRead) {
   let handle;
   try {
-    handle = await open(path, 'r');
+    const real = await realpath(path);
+    if (!isInside(await realpath(dirname(path)), real) && !mayRead(real)) throw new Error(`it is a link to ${real}, outside the permitted directories`);
+    handle = await open(real, 'r');
     if (!(await handle.stat()).isFile()) return null;
     const buffer = Buffer.alloc(MAX_CONTEXT_FILE_BYTES + 1);
     let length = 0;
@@ -31,20 +37,21 @@ async function readCapped(path) {
 }
 
 /** Instruction files from the config directory, then from the filesystem root down to `cwd`: [{ path, content }]. */
-export async function loadContextFiles({ cwd, env = process.env, warn = () => {} }) {
+export async function loadContextFiles({ cwd, env = process.env, warn = () => {}, mayRead = () => true }) {
   const directories = [];
   for (let dir = cwd; ; dir = dirname(dir)) {
     directories.unshift(dir);
     if (dir === dirname(dir)) break;
   }
-  directories.unshift(dirname(configPath(env)));
+  const own = dirname(configPath(env)); // the user's own directory, which no project controls
+  directories.unshift(own);
   const files = [];
   const seen = new Set();
   for (const directory of directories) {
     for (const name of CONTEXT_FILE_NAMES) {
       const path = join(directory, name);
       try {
-        const content = await readCapped(path);
+        const content = await readCapped(path, directory === own ? () => true : mayRead);
         if (content === null) continue;
         const real = await realpath(path);
         if (!seen.has(real) && content.trim()) files.push({ path, content });
@@ -57,10 +64,10 @@ export async function loadContextFiles({ cwd, env = process.env, warn = () => {}
 }
 
 /** The index of the project's notes, when there is one. */
-export async function loadMemoryIndex({ cwd, warn = () => {} }) {
+export async function loadMemoryIndex({ cwd, warn = () => {}, mayRead = () => true }) {
   const path = join(cwd, 'durable-memory', 'index.md');
   try {
-    const content = await readCapped(path);
+    const content = await readCapped(path, (real) => isInside(cwd, real) || mayRead(real));
     return content?.trim() ? [{ path, content: `${content.trimEnd()}\n\ndurable-memory/ holds notes for future sessions; keep index.md as a table of contents of one-line pointers.` }] : [];
   } catch (error) {
     warn(`Could not read ${path}: ${error.message}`);

@@ -11,15 +11,15 @@ export function expandPath(path, cwd) {
 }
 
 /** The path with every symlink resolved, including a last one whose target does not exist yet. */
-export async function realTarget(path, depth = 0) {
-  if (depth > 40) throw Object.assign(new Error(`ELOOP: too many symbolic links, open '${path}'`), { code: 'ELOOP' });
+export async function realTarget(path, links = 0) {
+  if (links > 40) throw Object.assign(new Error(`ELOOP: too many symbolic links, open '${path}'`), { code: 'ELOOP' });
   try { return await realpath(path); } catch (error) { if (error.code !== 'ENOENT') throw error; }
   const parent = dirname(path);
   if (parent === path) return path;
   let link = null;
   try { if ((await lstat(path)).isSymbolicLink()) link = await readlink(path); } catch (error) { if (error.code !== 'ENOENT') throw error; }
-  const realParent = await realTarget(parent, depth + 1);
-  return link === null ? join(realParent, basename(path)) : realTarget(resolve(realParent, link), depth + 1);
+  const realParent = await realTarget(parent, links);
+  return link === null ? join(realParent, basename(path)) : realTarget(resolve(realParent, link), links + 1);
 }
 
 /** The one path a tool call may open: `~` and file:// expanded, absolute, no symlinks left. */

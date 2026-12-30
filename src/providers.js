@@ -164,6 +164,9 @@ export function hasProviderCredential(record, config = {}, env = process.env) {
   return route.requiresApiKey === false || Boolean(route.apiKey);
 }
 
+/** An API that redirects would take the key along to another host, so a redirect is an error. */
+const fetchWithoutRedirect = (input, init) => globalThis.fetch(input, { ...init, redirect: 'error' });
+
 export function createModel(record, config = {}, env = process.env) {
   const route = resolveProviderRoute(record, config, env);
   if (route.requiresApiKey !== false && !route.apiKey) {
@@ -175,12 +178,13 @@ export function createModel(record, config = {}, env = process.env) {
     const provider = createOpenAICompatible({
       name: route.name,
       baseURL: route.baseURL,
+      fetch: fetchWithoutRedirect,
       ...(route.apiKey ? { apiKey: route.apiKey } : {}),
     });
     return provider(route.modelId);
   }
 
-  const options = route.apiKey ? { apiKey: route.apiKey } : {};
+  const options = { fetch: fetchWithoutRedirect, ...(route.apiKey ? { apiKey: route.apiKey } : {}) };
   if (route.baseURL) options.baseURL = route.baseURL;
   return route.create(options)(route.modelId);
 }

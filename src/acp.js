@@ -130,8 +130,9 @@ export class AcpAgent {
     const controller = new AbortController();
     this.active.set(sessionId, controller);
     try {
+      let spoke = false; // the client joins the texts of a turn, so those of later steps start a new paragraph
       await agent.turn(text, { signal: controller.signal, onEvent: event => {
-        if (event.type === 'text') this.text(sessionId, 'assistant', event.text);
+        if (event.type === 'text') { this.text(sessionId, 'assistant', `${spoke ? '\n\n' : ''}${event.text}`); spoke = true; }
         if (event.type === 'tool_call') this.toolCall(sessionId, event);
         if (event.type === 'tool_result') this.toolResult(sessionId, event);
       } });

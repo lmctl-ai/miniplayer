@@ -138,7 +138,7 @@ export class Agent {
   /** Read the files the prompt is made of. Done at the start of every turn, so edits to them are picked up. */
   async loadContext() {
     if (this.bare || this.system !== undefined) return;
-    const options = { cwd: this.cwd, env: this.runtime.env, warn: this.runtime.warn };
+    const options = { cwd: this.cwd, env: this.runtime.env, warn: this.runtime.warn, mayRead: this.policy.reachable };
     this.files = this.contextFiles ?? this.config.contextFiles ?? true
       ? [...await loadContextFiles(options), ...(this.config.durableMemory ? await loadMemoryIndex(options) : [])] : [];
     this.outlines ??= Object.fromEntries(await Promise.all(this.tools.filter((tool) => tool.outline && this.policy.allowed(tool.name))
@@ -216,6 +216,7 @@ export class Agent {
     const tool = this.tools.find(({ name }) => name === call.name);
     if (!tool) throw new Error(`Tool ${call.name} not found`);
     if (!this.policy.allowed(tool.name)) this.policy.check(tool.name);
+    if (!this.toolsFor(record).includes(tool)) throw new Error(`Tool ${call.name} was not offered to this model`);
     const args = toolArguments(tool, call);
     // The tool opens exactly the path that was checked.
     const path = tool.parameters.properties.path ? await resolveToolPath(args.path, this.cwd) : undefined;
@@ -298,7 +299,7 @@ export class Agent {
     try {
       const reply = await ask({ system: NOTES_SYSTEM_PROMPT, prompt: `${conversation(items.map((item) => item.message), window)}${NOTES_PROMPT}` });
       const text = contentText(reply.content).trim();
-      return text ? await writeSessionNotes(this.cwd, this.redact(text)) : undefined;
+      return text ? await writeSessionNotes(this.cwd, this.redact(text), { check: (path) => this.policy.check('write', path) }) : undefined;
     } catch (error) {
       this.runtime.warn?.(`Could not write session notes: ${this.redact(String(error.message))}`);
       return undefined;

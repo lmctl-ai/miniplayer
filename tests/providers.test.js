@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
 import test from 'node:test';
 
 import { routed } from './helpers.js';
@@ -48,4 +49,19 @@ test('a step sends definitions the SDK cannot run, and never stores OpenAI respo
   assert.equal(seen[1].maxOutputTokens, undefined);
   await step('anthropic/new', { record: routed('anthropic/new', { context_window: { output_tokens: 9000 } }), env: { ANTHROPIC_API_KEY: 'k' } });
   assert.equal(seen[2].maxOutputTokens, 9000);
+});
+
+test('a redirect fails instead of taking the key to another host', async (t) => {
+  let reached = 0;
+  const other = createServer((request, response) => { reached += 1; response.end('{}'); });
+  const api = createServer((request, response) => { response.writeHead(307, { location: `http://localhost:${other.address().port}/` }).end(); });
+  for (const server of [other, api]) await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => { other.close(); api.close(); });
+  for (const id of ['anthropic/claude-x', 'openai/gpt-x', 'gemini/g', 'deepseek/deepseek-flash']) {
+    const record = routed(id);
+    const config = { provider: { [record.miniplayer.provider]: { baseURL: `http://127.0.0.1:${api.address().port}/v1` } } };
+    const model = createModel(record, config, { [record.miniplayer.key_env]: 'k' });
+    await assert.rejects(model.doGenerate({ prompt: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }] }));
+  }
+  assert.equal(reached, 0);
 });

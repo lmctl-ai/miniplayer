@@ -7,6 +7,7 @@ import { MAX_CONTEXT_FILE_BYTES, loadContextFiles, promptSections } from '../src
 import { WRAP_UP_PROMPT } from '../src/cli.js';
 import { main } from '../src/index.js';
 import { writeSessionNotes } from '../src/notes.js';
+import { createPolicy } from '../src/permissions.js';
 import { createTools } from '../src/tools/index.js';
 import { faketool, memoryIo, readSessions, routed, tempDir } from './helpers.js';
 
@@ -142,7 +143,29 @@ test('notes of the same second get their own files, and the index keeps its line
   mkdirSync(join(cwd, 'durable-memory'));
   writeFileSync(join(cwd, 'durable-memory', 'index.md'), '# Index\n- old');
   const now = new Date('2026-01-31T10:20:30Z');
-  assert.equal(await writeSessionNotes(cwd, 'a', now), 'durable-memory/2026-01-31-102030-session-notes.md');
-  assert.equal(await writeSessionNotes(cwd, 'b', now), 'durable-memory/2026-01-31-102030-session-notes-1.md');
+  assert.equal(await writeSessionNotes(cwd, 'a', { now }), 'durable-memory/2026-01-31-102030-session-notes.md');
+  assert.equal(await writeSessionNotes(cwd, 'b', { now }), 'durable-memory/2026-01-31-102030-session-notes-1.md');
   assert.match(readFileSync(join(cwd, 'durable-memory', 'index.md'), 'utf8'), /^# Index\n- old\n- \[2026-01-31-102030-session-notes\.md\]\(.*\): Session notes from 2026-01-31 10:20:30 UTC\n- .*-1\.md/);
+});
+
+test('a project cannot link its context files or notes to places outside the permitted directories', { skip: process.platform === 'win32' }, async (t) => {
+  const outside = tempDir(t);
+  writeFileSync(join(outside, 'secret'), 'SECRET');
+  const cwd = tempDir(t);
+  const env = { MINIPLAYER_CONFIG: join(tempDir(t), 'config.json') };
+  symlinkSync(join(outside, 'secret'), join(cwd, 'AGENTS.md'));
+  const { reachable, check } = await createPolicy({ level: 'workspace', cwd });
+  const warnings = [];
+  assert.deepEqual(await loadContextFiles({ cwd, env, mayRead: reachable, warn: (message) => warnings.push(message) }), []);
+  assert.match(warnings.join(), /outside the permitted directories/);
+  const { reachable: full } = await createPolicy({ level: 'full', cwd });
+  assert.equal((await loadContextFiles({ cwd, env, mayRead: full }))[0].content, 'SECRET');
+  symlinkSync(outside, join(cwd, 'durable-memory'));
+  await assert.rejects(writeSessionNotes(cwd, 'notes', { check: (path) => check('write', path) }), /Permission denied/);
+  assert.deepEqual(readdirSync(outside), ['secret']);
+  // A link beside its target, such as CLAUDE.md -> AGENTS.md, is fine at every level.
+  const linked = tempDir(t);
+  writeFileSync(join(linked, 'NOTES.md'), 'rules');
+  symlinkSync('NOTES.md', join(linked, 'AGENTS.md'));
+  assert.equal((await loadContextFiles({ cwd: linked, env, mayRead: () => false }))[0].content, 'rules');
 });

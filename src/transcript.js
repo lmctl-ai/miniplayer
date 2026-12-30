@@ -104,8 +104,10 @@ export class Transcript {
     let id;
     do { id = randomUUID().slice(0, 8); } while (this.ids.has(id));
     const entry = { type, id, parentId: this.entries.at(-1)?.id ?? null, timestamp: new Date().toISOString(), ...fields };
-    const started = this.bytes > 0;
-    if (this.path && (started || (type === 'message' && fields.message.role === 'user'))) {
+    // A file deleted while this session is open is written again in full: without its header it could not be opened.
+    const started = this.bytes > 0 && existsSync(this.path);
+    if (!started && this.bytes > 0) Object.assign(this, { bytes: 0, endsWithNewline: true, rewrite: true });
+    if (this.path && (started || this.rewrite || (type === 'message' && fields.message.role === 'user'))) {
       const pending = started ? [entry] : [this.header, ...this.entries, entry];
       // A half-written last line must not swallow this entry.
       const text = `${this.endsWithNewline ? '' : '\n'}${pending.map((item) => `${JSON.stringify(item)}\n`).join('')}`;
@@ -116,6 +118,7 @@ export class Transcript {
       }
       this.bytes += Buffer.byteLength(text);
       this.endsWithNewline = true;
+      this.rewrite = false;
     }
     this.entries.push(entry);
     this.ids.add(id);

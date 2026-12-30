@@ -36,6 +36,8 @@ export async function createPolicy({ permissions = {}, level: flag, cwd, protect
   const refused = await Promise.all(protectedPaths.map((path) => realTarget(path)));
   return {
     level, roots, allowed,
+    /** Whether a resolved path is within reach of this level, whatever tool asks. */
+    reachable: (path) => level === 'full' || roots.some((root) => isInside(root, path)),
     /** Throws the reason when this call may not run. `path` is the resolved path the tool will open. */
     check(name, path) {
       if (!allowed(name)) {

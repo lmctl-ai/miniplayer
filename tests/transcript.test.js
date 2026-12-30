@@ -131,3 +131,15 @@ test('two waiters cannot both take over a dead owner\'s lock', async (t) => {
   const results = await Promise.allSettled([open(session.id).lock(), open(session.id).lock(), open(session.id).lock()]);
   assert.equal(results.filter((result) => result.status === 'fulfilled').length, 1);
 });
+
+test('a session file deleted while the session is open is written again in full', (t) => {
+  const directory = mkdtempSync(join(tmpdir(), 'miniplayer-deleted-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const transcript = Transcript.create({ directory, cwd: directory });
+  transcript.appendMessage({ role: 'user', content: [{ type: 'text', text: 'one' }] });
+  rmSync(transcript.path);
+  transcript.append('model_change', { provider: 'p', modelId: 'm' });
+  transcript.appendMessage({ role: 'user', content: [{ type: 'text', text: 'two' }] });
+  const reopened = Transcript.open({ directory, id: transcript.id, cwd: directory });
+  assert.deepEqual(reopened.entries, transcript.entries);
+});

@@ -228,7 +228,10 @@ miniplayer never asks. The level is set before the session starts, by `--permiss
 - **This is a policy, not a sandbox.** At `full`, the default, the model can do whatever your user account can. Once
   `bash` is allowed, the path limits are only advice. For untrusted input or repositories, use `read-only` or a container.
 - Known API keys (the catalog's key variables, `LLMPROXY_KEY`, keys in the config) are replaced by `[redacted]` in tool
-  results and errors. Commands still inherit your environment.
+  results and errors, when they appear whole. Other secrets, a key that a command splits or encodes, and what the model
+  itself writes are not. Commands still inherit your environment.
+- Below `full`, a context file or `durable-memory/` that links outside the permitted directories is not used. Hard links
+  cannot be told apart from normal files.
 
 ### External tools
 

@@ -110,7 +110,7 @@ const CASES = {
     check(first.code === 0 && id, first, 'a sessionId');
     const second = await cli(['run', '-m', model, '--session', id, 'What is the code word? Reply with that word only.']);
     check(second.code === 0 && /heron/i.test(second.out), second, 'the resumed session to recall "heron"');
-    // pi exits 0 with an empty reply here (pi-provider review, N1); miniplayer must refuse. No model call.
+    // pi exits 0 with an empty reply here; miniplayer must refuse. No model call.
     const foreign = await cli(['run', '-m', model, '--session', id, 'hi'], { cwd: elsewhere });
     check(foreign.code !== 0 && foreign.out === '' && /belongs to/.test(foreign.err), foreign, 'a refusal from another directory');
     storedMessages(home, id);
