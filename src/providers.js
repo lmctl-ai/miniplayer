@@ -97,6 +97,67 @@ const SDK_FACTORIES = {
 };
 const PASSTHROUGH_ROUTED_MODEL = /^\S+$/;
 
+// ---- llmproxy: one app key in front of several providers ----------------------------------------
+// `llmproxy/<provider>/<model>` sends `<provider>/<model>` through a proxy that serves each
+// provider's own API under its own path. The address comes from LLMPROXY_URL (or
+// provider.llmproxy.baseURL) and the key from LLMPROXY_KEY (or provider.llmproxy.apiKey) only:
+// a provider's own key must never be sent to the proxy.
+export const PROXY_PROVIDER = 'llmproxy';
+const PROXY_ROUTES = {
+  openai: { path: 'openai/v1', sdk: 'openai' },
+  anthropic: { path: 'anthropic/v1', sdk: 'anthropic' },
+  'ollama-cloud': { path: 'ollama/v1', sdk: 'openai-compatible' },
+  deepseek: { path: 'deepseek/v1', sdk: 'openai-compatible' },
+  openrouter: { path: 'openrouter/v1', sdk: 'openai-compatible' },
+};
+
+/** The record for `llmproxy/<provider>/<model>`, with the direct model's catalog facts when listed. */
+export function createProxyRecord(selector, records = []) {
+  if (!selector.startsWith(`${PROXY_PROVIDER}/`)) return null;
+  const direct = selector.slice(PROXY_PROVIDER.length + 1);
+  const separator = direct.indexOf('/');
+  const upstream = direct.slice(0, Math.max(separator, 0));
+  const model = direct.slice(separator + 1);
+  if (!Object.hasOwn(PROXY_ROUTES, upstream) || !PASSTHROUGH_ROUTED_MODEL.test(model)) {
+    throw new MiniplayerError(
+      `Invalid proxy model "${selector}": use ${PROXY_PROVIDER}/<provider>/<model> with one of ${Object.keys(PROXY_ROUTES).join(', ')}`,
+    );
+  }
+  const listed = records.find((record) => record?.miniplayer?.id === direct);
+  return {
+    source: 'litellm',
+    mode: 'chat',
+    gateway_id: null,
+    canonical_slug: null,
+    ...listed,
+    record_id: `direct:${selector}`,
+    provider: PROXY_PROVIDER,
+    vendor_model_id: model,
+    source_model_id: selector,
+    miniplayer: {
+      id: selector, provider: PROXY_PROVIDER, upstream, model, sdk: PROXY_ROUTES[upstream].sdk, base_url: null, key_env: 'LLMPROXY_KEY',
+    },
+  };
+}
+
+function proxyRoute(route, config, env) {
+  const settings = providerConfig(config, PROXY_PROVIDER);
+  const address = env.LLMPROXY_URL || settings.baseURL;
+  if (!address) {
+    throw new MiniplayerError(`Missing proxy address for ${route.id}: export LLMPROXY_URL=https://... (or set provider.${PROXY_PROVIDER}.baseURL in the config)`);
+  }
+  return {
+    kind: route.sdk === 'openai-compatible' ? 'openai-compatible' : 'native',
+    ...(route.sdk === 'openai-compatible' ? {} : { create: SDK_FACTORIES[route.sdk] }),
+    name: PROXY_PROVIDER,
+    baseURL: `${address.replace(/\/+$/, '')}/${PROXY_ROUTES[route.upstream].path}`,
+    apiKey: env.LLMPROXY_KEY || settings.apiKey,
+    envKey: 'LLMPROXY_KEY',
+    requiresApiKey: true,
+    modelId: route.model,
+  };
+}
+
 function catalogRoute(record, config, env) {
   const route = record.miniplayer;
   const label = route.id ?? record.record_id;
@@ -224,6 +285,7 @@ function litellmVendorModelId(record) {
 }
 
 export function resolveProviderRoute(record, config = {}, env = process.env) {
+  if (record.miniplayer?.provider === PROXY_PROVIDER) return proxyRoute(record.miniplayer, config, env);
   if (record.miniplayer) return catalogRoute(record, config, env);
 
   if (record.source === 'openrouter') {

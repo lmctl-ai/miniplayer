@@ -58,6 +58,8 @@ Project knowledge lives in `durable-memory/`. Start at `durable-memory/index.md`
   passes through for any catalog-routed provider (`createRoutedPassthroughRecord`).
 - `LITELLM_PROVIDERS` + `createPassthroughRecord` are the fallback for records without the column
   (old caches, fixtures); their routes must stay unchanged (the existing provider tests pin them).
+- `llmproxy/<provider>/<model>` is handled before the catalog (`createProxyRecord`, `proxyRoute`): address from
+  `LLMPROXY_URL`, key from `LLMPROXY_KEY` only. Never fall back to a provider's own key there.
 - Errors name the env var to export, never a key value. `miniplayer providers` / `models --routed`
   report key_set yes/no/keyless only.
 
@@ -89,6 +91,11 @@ Add an entry to `~/.config/miniplayer/config.json`:
 ```
 
 Tool names are sanitized to `[a-zA-Z0-9_-]`. The command must be an executable binary in `$PATH` or an absolute path.
+
+## Live check
+
+`node scripts/live-check.mjs [member ...]` runs a few tiny paid prompts per provider whose key is set (`--list` shows the
+members). It uses an empty config and its own session store. Run it after a change to routing, sessions or requests.
 
 ## Manual Ollama Verification
 

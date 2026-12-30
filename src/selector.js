@@ -1,7 +1,7 @@
 import { findSelectorMatches } from './catalog.js';
 import { resolveAlias } from './config.js';
 import { MiniplayerError } from './errors.js';
-import { createPassthroughRecord, createRoutedPassthroughRecord, knownProviderRoutes } from './providers.js';
+import { createPassthroughRecord, createProxyRecord, createRoutedPassthroughRecord, knownProviderRoutes } from './providers.js';
 import { mockRecord } from './mock.js';
 
 export function resolveCallableModel(records, selector, aliases = {}) {
@@ -12,6 +12,8 @@ export function resolveCallableModel(records, selector, aliases = {}) {
   const resolvedSelector = resolveAlias(selector, aliases);
   const mock = mockRecord(resolvedSelector);
   if (mock) return { record: mock, selector: resolvedSelector, passthrough: true };
+  const proxied = createProxyRecord(resolvedSelector, records);
+  if (proxied) return { record: proxied, selector: resolvedSelector, passthrough: true };
   const matches = findSelectorMatches(records, resolvedSelector);
   if (matches.length > 1) {
     const ids = matches.map((record) => record.record_id).join(', ');

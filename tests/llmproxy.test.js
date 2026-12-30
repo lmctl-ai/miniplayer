@@ -1,0 +1,72 @@
+import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import test from 'node:test';
+
+import { generateOneShot, hasProviderCredential, resolveProviderRoute } from '../src/providers.js';
+import { resolveCallableModel } from '../src/selector.js';
+
+const listed = {
+  record_id: 'litellm:claude-x', source: 'litellm', provider: 'anthropic', mode: 'chat', vendor_model_id: 'claude-x',
+  source_model_id: 'claude-x', context_window: { total_tokens: 1000 }, capabilities: { supports_function_calling: true },
+  miniplayer: { id: 'anthropic/claude-x', provider: 'anthropic', model: 'claude-x', sdk: 'anthropic', base_url: null, key_env: 'ANTHROPIC_API_KEY' },
+};
+const pick = (selector) => resolveCallableModel([listed], selector).record;
+const env = { LLMPROXY_URL: 'https://proxy.example/', LLMPROXY_KEY: 'app-key', ANTHROPIC_API_KEY: 'real-a', OPENAI_API_KEY: 'real-o', DEEPSEEK_API_KEY: 'real-d' };
+
+test('llmproxy ids use the path of each provider and only the app key', () => {
+  for (const [id, baseURL, modelId, kind] of [
+    ['openai/gpt-x', 'https://proxy.example/openai/v1', 'gpt-x', 'native'],
+    ['anthropic/claude-x', 'https://proxy.example/anthropic/v1', 'claude-x', 'native'],
+    ['ollama-cloud/m:1', 'https://proxy.example/ollama/v1', 'm:1', 'openai-compatible'],
+    ['deepseek/d', 'https://proxy.example/deepseek/v1', 'd', 'openai-compatible'],
+    ['openrouter/z-ai/glm', 'https://proxy.example/openrouter/v1', 'z-ai/glm', 'openai-compatible'],
+  ]) {
+    const route = resolveProviderRoute(pick(`llmproxy/${id}`), {}, env);
+    assert.deepEqual([route.baseURL, route.modelId, route.kind, route.apiKey], [baseURL, modelId, kind, 'app-key'], id);
+  }
+});
+
+test('llmproxy keeps the catalog facts of the direct model and leaves the direct id alone', () => {
+  assert.equal(pick('llmproxy/anthropic/claude-x').context_window.total_tokens, 1000);
+  assert.equal(pick('anthropic/claude-x'), listed);
+  assert.equal(resolveProviderRoute(listed, {}, env).apiKey, 'real-a');
+});
+
+test('llmproxy falls back to config, and never to a provider key', () => {
+  const config = { provider: { llmproxy: { baseURL: 'http://localhost:8088', apiKey: 'from-config' }, anthropic: { apiKey: 'direct' } } };
+  const record = pick('llmproxy/anthropic/claude-x');
+  assert.equal(resolveProviderRoute(record, config, {}).apiKey, 'from-config');
+  assert.equal(resolveProviderRoute(record, config, {}).baseURL, 'http://localhost:8088/anthropic/v1');
+  assert.equal(hasProviderCredential(record, {}, { ...env, LLMPROXY_KEY: '' }), false);
+});
+
+test('llmproxy errors name what is missing', () => {
+  const record = pick('llmproxy/anthropic/claude-x');
+  assert.throws(() => resolveProviderRoute(record, {}, { LLMPROXY_KEY: 'k' }), /LLMPROXY_URL/);
+  for (const bad of ['llmproxy/', 'llmproxy/claude-x', 'llmproxy/anthropic/', 'llmproxy/toString/x', 'llmproxy/groq/x']) {
+    assert.throws(() => pick(bad), /Invalid proxy model/, bad);
+  }
+});
+
+test('a proxied request carries the app key and no provider key', async () => {
+  let seen;
+  const server = createServer((req, res) => {
+    let body = '';
+    req.on('data', (chunk) => { body += chunk; });
+    req.on('end', () => {
+      seen = { url: req.url, headers: JSON.stringify(req.headers), model: JSON.parse(body).model };
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify({ id: '1', object: 'chat.completion', created: 0, model: 'd', choices: [{ index: 0, message: { role: 'assistant', content: 'pong' }, finish_reason: 'stop' }], usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } }));
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const text = await generateOneShot({ record: pick('llmproxy/deepseek/d'), prompt: 'hi', tools: {}, config: {},
+      env: { ...env, LLMPROXY_URL: `http://127.0.0.1:${server.address().port}` } });
+    assert.equal(text, 'pong');
+    assert.equal(seen.url, '/deepseek/v1/chat/completions');
+    assert.equal(seen.model, 'd');
+    assert.match(seen.headers, /Bearer app-key/);
+    assert.doesNotMatch(seen.headers, /real-/);
+  } finally { server.close(); }
+});

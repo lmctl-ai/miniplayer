@@ -106,6 +106,10 @@ miniplayer needs no provider table of its own.
 - **Overrides**: the config file is only needed to change a base URL
   (`"provider": {"together_ai": {"baseURL": "https://proxy.example/v1"}}`).
 - **Ollama** is keyless; `OLLAMA_HOST` (server origin) replaces the default `http://localhost:11434/v1`.
+- **llmproxy**: `llmproxy/<provider>/<model>` (for example `llmproxy/anthropic/claude-haiku-5-5`) sends the
+  model through an llmproxy server, which holds the provider keys and gives you one app key. Export
+  `LLMPROXY_URL` (the server origin) and `LLMPROXY_KEY`. Supported providers: `openai`, `anthropic`,
+  `ollama-cloud`, `deepseek` and `openrouter`. A provider's own key is never sent to the proxy.
 - **Older catalogs** (cached before the column existed, or pinned files without it) keep working
   through the built-in table below (`source: built-in` in `miniplayer providers`).
 
