@@ -5,12 +5,13 @@ summary: What miniplayer is, how to build and test it, CI layout, and current st
 
 # Overview, build and test, status
 
-Miniplayer is a minimal Node 20+ ESM harness for language models: PROMPT IN, TEXT OUT. See `AGENTS.md` for the architecture rules.
+Miniplayer is a small Node 20+ ESM harness for language models: pure `run` and `classify`, and a coding agent in `chat` and `acp`. See `AGENTS.md` for the architecture rules.
 
 ## Build and test
 
 - `npm ci` then `npm test` (Node native runner, hermetic, no network).
-- `npm run build:memory-index` regenerates `index.md`; `npm run check:memory` validates notes.
+- `index.md` here is edited by hand.
+- `node scripts/live-check.mjs` checks real providers (paid, small).
 - Standalone binaries come from `scripts/build-bun.mjs` and need Bun.
 
 ## CI
@@ -20,5 +21,5 @@ Miniplayer is a minimal Node 20+ ESM harness for language models: PROMPT IN, TEX
 
 ## Status and next
 
-- Tests pass locally (205 pass, 2 skipped without Bun).
+- Version 3.0.0, see `2026-12-30-harness-v3.md`. Not released to npm yet.
 - Next: install Bun in a dedicated CI leg if binary builds should be verified on every push.

@@ -211,6 +211,8 @@ export async function generateStep({
       ...(tools.length ? { tools: Object.fromEntries(tools.map(({ name, description, parameters }) => [name, tool({ description, inputSchema: jsonSchema(parameters) })])) } : {}),
       // Without stored responses the SDK sends full items and encrypted reasoning, which never expire.
       ...(record.miniplayer.sdk === 'openai' ? { providerOptions: { openai: { store: false } } } : {}),
+      // Anthropic requires a limit, and the SDK only knows the one of models older than itself.
+      ...(record.miniplayer.sdk === 'anthropic' && record.context_window?.output_tokens ? { maxOutputTokens: record.context_window.output_tokens } : {}),
       abortSignal: controller.signal,
     });
     // Explicit cancellation is never a successful result, even if a backend ignored it.

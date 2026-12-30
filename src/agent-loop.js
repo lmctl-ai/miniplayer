@@ -230,15 +230,18 @@ export class Agent {
 
   // ---- compaction -------------------------------------------------------------------------------
 
+  contextSize(record) {
+    const { text, tools } = this.systemFor(record);
+    return contextTokens(this.items(), text.length + JSON.stringify(tools).length);
+  }
+
   async compactIfNeeded(record, plan, signal) {
     const { id } = modelRef(record);
     const window = contextWindow(id, record, this.config);
     const { threshold, keep } = compactionLimits(window, this.config.compact);
     const items = this.items();
-    const { text, tools } = this.systemFor(record);
-    const promptChars = text.length + JSON.stringify(tools).length;
-    if (this.compactionFailed || contextTokens(items, promptChars) <= threshold) return;
-    await this.compact({ items, cut: findCut(items, keep), window, plan, signal });
+    if (this.compactionFailed || this.contextSize(record) <= threshold) return;
+    await this.compact({ record, items, cut: findCut(items, keep), window, plan, signal });
   }
 
   /** For /compact: keep only the last turn, however small the session is. */
@@ -248,15 +251,16 @@ export class Agent {
     const release = await this.transcript.lock();
     try {
       const plan = this.plan();
+      await this.loadContext();
       const items = this.items();
       const cut = findCut(items, 1, { wholeTurns: true });
       if (cut < 0) return false;
       const { record } = plan.candidates[0];
-      return await this.compact({ items, cut, window: contextWindow(modelRef(record).id, record, this.config), plan, signal });
+      return await this.compact({ record, items, cut, window: contextWindow(modelRef(record).id, record, this.config), plan, signal });
     } finally { release(); }
   }
 
-  async compact({ items, cut, window, plan, signal }) {
+  async compact({ record: current, items, cut, window, plan, signal }) {
     if (cut < 0) return false;
     const path = this.transcript.activePath();
     const previous = path.findLast((entry) => entry.type === 'compaction');
@@ -269,7 +273,7 @@ export class Agent {
       }, signal);
       return assistantMessage(result, used, startedAt);
     };
-    const tokensBefore = contextTokens(items);
+    const tokensBefore = this.contextSize(current);
     try {
       const fields = await summarize({ items, cut, previousDetails: previous?.details, window, ask });
       const system = currentSystem(path);
@@ -278,7 +282,7 @@ export class Agent {
         systemMessage: { role: 'system', content: system.content, sections: system.sections, ...(system.tools.length ? { toolsAdded: system.tools } : {}), timestamp: Date.now() },
       });
       const notes = await this.writeNotes(items.slice(0, cut), window, ask);
-      this.runtime.info?.(`[compacted: ${tokensBefore} -> ${contextTokens(this.items())} tokens${notes ? `, notes: ${notes}` : ''}]`);
+      this.runtime.info?.(`[compacted: ${tokensBefore} -> ${this.contextSize(current)} tokens${notes ? `, notes: ${notes}` : ''}]`);
       return true;
     } catch (error) {
       signal?.throwIfAborted();

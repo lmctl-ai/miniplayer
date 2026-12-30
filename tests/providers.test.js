@@ -45,4 +45,7 @@ test('a step sends definitions the SDK cannot run, and never stores OpenAI respo
   assert.equal(seen[0].tools.read.execute, undefined);
   assert.deepEqual(seen[0].providerOptions, { openai: { store: false } });
   assert.equal('tools' in seen[1] || 'providerOptions' in seen[1] || 'system' in seen[1], false);
+  assert.equal(seen[1].maxOutputTokens, undefined);
+  await step('anthropic/new', { record: routed('anthropic/new', { context_window: { output_tokens: 9000 } }), env: { ANTHROPIC_API_KEY: 'k' } });
+  assert.equal(seen[2].maxOutputTokens, 9000);
 });

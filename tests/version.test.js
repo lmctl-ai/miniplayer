@@ -152,7 +152,7 @@ test('cli top-level --version, -v, and version flags exit 0 and print version', 
   // Mutation check: prove that a mutant output with wrong version (e.g. 2.999.999) fails the version check
   const wrongVersionMutants = [
     'miniplayer 2.999.999\n',
-    'miniplayer 3.0.0\n',
+    'miniplayer 2.0.0\n',
     'miniplayer 1.0.0\n',
     'miniplayer 2.0.1\n',
   ];

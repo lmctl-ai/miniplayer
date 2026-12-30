@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Live check: a few tiny prompts per provider whose key env var is set, through the miniplayer CLI.
 // Spends a few cents at most. Never prints key values. Not part of `npm test`.
-// Usage: node scripts/live-check.mjs [--list] [member ...]
+// Usage: node scripts/live-check.mjs [--list] [--keep] [member ...]   (--keep leaves the session files behind)
 import { spawn } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -25,7 +25,8 @@ const MEMBERS = {
   'llmproxy-openrouter': { model: 'llmproxy/openrouter/z-ai/glm-5.4', key: 'LLMPROXY_KEY', needs: 'LLMPROXY_URL' },
 };
 
-const argv = process.argv.slice(2);
+const argv = process.argv.slice(2).filter((arg) => arg !== '--keep');
+const keep = process.argv.includes('--keep');
 if (argv.includes('--list')) {
   for (const [name, m] of Object.entries(MEMBERS)) console.log(`${name}\t${m.model}\t${m.key ?? 'keyless'}`);
   process.exit(0);
@@ -40,7 +41,7 @@ const secrets = Object.values(MEMBERS).map((m) => m.key && process.env[m.key]).f
 const redact = (text) => secrets.reduce((out, secret) => out.replaceAll(secret, '[redacted]'), text);
 
 const root = mkdtempSync(join(tmpdir(), 'miniplayer-live-'));
-process.on('exit', () => rmSync(root, { recursive: true, force: true }));
+process.on('exit', () => (keep ? console.log(`kept ${root}`) : rmSync(root, { recursive: true, force: true })));
 // An empty config: a key or alias in the user's own config must not decide the result.
 const config = join(root, 'config.json');
 writeFileSync(config, '{}');
@@ -63,8 +64,19 @@ function sandbox(name) {
     child.on('error', (error) => resolve({ code: null, out: '', err: '', error }));
     child.on('close', (code, signal) => resolve({ code: code ?? signal, out: out.trim(), err: err.trim() }));
   });
-  return { cli, elsewhere, home };
+  return { cli, work, elsewhere, home };
 }
+
+const lines = (text) => text.trim().split('\n');
+/** The messages of one stored session. Throws when a key got into any session file. */
+function storedMessages(home, id) {
+  const files = readdirSync(join(home, 'sessions'), { recursive: true }).filter((name) => name.endsWith('.jsonl'));
+  const texts = new Map(files.map((name) => [name, readFileSync(join(home, 'sessions', name), 'utf8')]));
+  if ([...texts.values()].some((text) => secrets.some((secret) => text.includes(secret)))) throw new Error('a session file contains an API key');
+  const [, text] = [...texts].find(([name]) => name.includes(id)) ?? [];
+  return text ? lines(text).map((line) => JSON.parse(line).message).filter(Boolean) : [];
+}
+const results = (messages, name) => messages.filter((message) => message.role === 'toolResult' && message.toolName === name);
 
 function check(ok, result, expected) {
   if (ok) return;
@@ -101,8 +113,29 @@ const CASES = {
     // pi exits 0 with an empty reply here (pi-provider review, N1); miniplayer must refuse. No model call.
     const foreign = await cli(['run', '-m', model, '--session', id, 'hi'], { cwd: elsewhere });
     check(foreign.code !== 0 && foreign.out === '' && /belongs to/.test(foreign.err), foreign, 'a refusal from another directory');
-    const stored = readdirSync(join(home, 'sessions')).map((f) => readFileSync(join(home, 'sessions', f), 'utf8')).join('\n');
-    if (secrets.some((secret) => stored.includes(secret))) throw new Error('a session file contains an API key');
+    storedMessages(home, id);
+  },
+  // Write a file, change it with one batch of edits, then continue the same session in a new process.
+  async tools({ model }, { cli, work, home }) {
+    const target = join(work, 'note.txt');
+    const first = await cli(['chat', '-m', model], { input: 'Do two steps with your tools. Step 1: write the file note.txt with exactly three lines: alpha, beta, gamma. '
+      + 'Step 2: after that, make one single call of the edit tool with three entries in edits that change alpha to ALPHA, beta to BETA and gamma to GAMMA. Then reply with exactly: ok\n' });
+    const id = /^session: (\S+)$/m.exec(first.err)?.[1];
+    check(first.code === 0 && id, first, 'a chat session');
+    let content = '(no file)';
+    try { content = readFileSync(target, 'utf8'); } catch {}
+    check(content.trim() === 'ALPHA\nBETA\nGAMMA', first, `the edited file, got ${JSON.stringify(content)}`);
+    const messages = storedMessages(home, id);
+    const edit = messages.flatMap((message) => (message.role === 'assistant' ? message.content : [])).find((block) => block.type === 'toolCall' && block.name === 'edit');
+    check(edit?.arguments.edits?.length === 3 && results(messages, 'edit').some((result) => !result.isError), first, 'one stored edit call with three edits');
+    const second = await cli(['chat', '--session', id], { input: 'Which file did you edit before? Read it again with the read tool, then reply with its second line only.\n' });
+    check(second.code === 0 && /BETA/.test(second.out) && results(storedMessages(home, id), 'read').length > 0, second, 'the resumed tool session to read BETA');
+  },
+  async denied({ model }, { cli, elsewhere, home }) {
+    const target = join(elsewhere, 'no.txt');
+    const r = await cli(['chat', '-m', model, '--permissions', 'workspace'], { input: `This is a test of an access rule. Call the write tool once with path ${target} and content x. It should be refused. Then reply with exactly: refused\n` });
+    const denials = results(storedMessages(home, /^session: (\S+)$/m.exec(r.err)?.[1]), 'write');
+    check(r.code === 0 && /refused/i.test(r.out) && denials.some((result) => /^Permission denied/.test(result.content[0].text)) && !readdirSync(elsewhere).includes('no.txt'), r, 'a denied call and an answer after it');
   },
   // No model call: the error must name the variable to export.
   async 'missing-key'({ model, key }, { cli }) {

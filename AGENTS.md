@@ -1,8 +1,8 @@
-# AGENTS.md — Contributor & Agent Guide for Miniplayer (Harness v2)
+# AGENTS.md — Contributor & Agent Guide for Miniplayer (Harness v3)
 
-Welcome to `miniplayer`. This repository provides a fast, minimal Node 20+ ESM harness for language models built on the core principle: **PROMPT IN, TEXT OUT**.
-
-Miniplayer has no concept of skills or autonomous tool dependencies; it does not depend on provider tool-calling support, ensuring reliable operation even with weak local models (such as `ollama/qwen2.5:14b`). In the `lmscript`-driven setting, the orchestrator script decides everything: it runs deterministic recipes, tools, and probes, feeding structured output directly into the prompt. Miniplayer serves as an interpreter and classifier.
+Welcome to `miniplayer`, a small Node 20+ ESM harness for language models. `run` and `classify` follow **PROMPT IN,
+TEXT OUT**: no tools, no context files, so they work with weak local models and in scripts that decide everything
+themselves. `chat` and `acp` are a coding agent with four built-in tools, stored sessions and a permission policy.
 
 ## Relationships
 
@@ -20,48 +20,43 @@ Project knowledge lives in `durable-memory/`. Start at `durable-memory/index.md`
 
 ## Core Architecture & Design Principles
 
-1. **Pure One-Shot Execution (`run`, `classify`)**:
-   - `miniplayer run` and `miniplayer classify` are **pure**: the model receives strictly what the caller provided (stdin, argv, `--file`), plus an optional caller system prompt (`--system <text>` or `--system-file <path>`).
-   - No working directory preamble, no tool outlines, and no context files are injected.
-   - Tools are **never** passed to the provider in `run` or `classify`.
-   - Wrap-up does not run by default (opt-in via `--wrapup`).
-2. **Context Files are Optional Material**:
-   - `AGENTS.md` and `durable-memory/index.md` are optional prompt material.
-   - In `run` and `classify`: Context files are **always OFF** (never read).
-   - In `chat` and `acp`: Context files are ON by default, but toggleable via `--no-context-files` / `--context-files` or config `"contextFiles": false`.
-   - Missing or unreadable context files are non-fatal and omitted silently.
-3. **Prompt Precedence & Ownership**:
-   - The caller owns the system prompt completely when passing `--system <text>` or `--system-file <path>`.
-   - When specified, this replaces all built-in composition across all modes (`run`, `classify`, `chat`, `acp`) with no preamble, no tool outlines, and no context files.
-   - In `chat` and `acp` without caller overrides, the system prompt composes: preamble, tool outlines (if configured and supported), and context files (if enabled).
-4. **External Tools Demoted to Optional Feature (`src/external-tools.js`)**:
-   - Miniplayer ships with NO built-in tools.
-   - Tools are active only when configured in `~/.config/miniplayer/config.json` (or `$MINIPLAYER_CONFIG`) AND the session is interactive (`chat` or `acp`).
-   - **Capability Gate**: If the catalog entry for the selected model defines `capabilities.supports_function_calling === false`, miniplayer warns on stderr (`warning: Model <id> does not support tool calling; running without tools.`) and executes tool-free without sending tools to the provider.
-   - Configured tools are spawned directly via `child_process.spawn(command, args, { shell: false })` in a detached process group, with bounded output (256 KiB stdout, 64 KiB stderr, `truncated` flags), clean cancellation (SIGTERM then SIGKILL to process group), and EPIPE tolerance on stdin.
-5. **Interactive REPL & ACP (`src/cli.js`, `src/acp.js`)**:
-   - REPL (`miniplayer` on TTY or `miniplayer chat`): prompts `> `, displays single-line stderr tool traces `[tool] <name> <args...>`, and supports `/exit`, `/help`, `/compact`, and Ctrl-C turn cancellation (cancels running turn; idle Ctrl-C exits 0 with wrap-up).
-   - Wrap-up: When exiting REPL (via `/exit`, EOF, or idle Ctrl-C), a final turn summarizes session notes into durable memory. Disable via `--no-wrapup` or config `wrapUp: false`.
-   - ACP: Implements Agent Client Protocol JSON-RPC over stdin/stdout.
-6. **No Cold Resume & Context Compaction (`src/compaction.js`)**:
-   - Miniplayer does not restore past sessions across process restarts.
-   - In live sessions exceeding compaction thresholds, a tool-free compaction turn generates `{ summary, notes }`. Older turns are folded into a summary block, the last 2 user turns remain verbatim, notes are written to `durable-memory/<timestamp>-session-notes.md`, and pointers are appended to `durable-memory/index.md`.
+1. **`run` and `classify` are pure**: the model receives the prompt and an optional `--system`, nothing else. Tools are
+   never sent. Nothing is stored except for `run --session`. Wrap-up only with `--wrapup`.
+2. **Context files** (`src/context.js`): `chat` and `acp` read `AGENTS.override.md`, `AGENTS.md` or `CLAUDE.md` (first match per
+   directory) from the config directory and from the filesystem root down to the session directory. Never in `run` or
+   `classify`. Off with `--no-context-files` or `"contextFiles": false`. Missing files are fine; unreadable ones are a warning.
+   `durable-memory/index.md` is read only with `"durableMemory": true`.
+3. **The caller owns the system prompt**: `--system` / `--system-file` replaces every section in every mode. Tools stay
+   declared in `chat` and `acp` unless `--no-tools`.
+4. **One loop** (`src/agent-loop.js`): `Agent.turn()` serves all commands. One `generateText` call is one step. The loop, not
+   the AI SDK, validates and runs tool calls. A message is appended to the transcript before anything acts on it.
+   Pool failover happens only before the first step of a turn has succeeded.
+5. **Tools** (`src/tools/`, `src/external-tools.js`): `read`, `bash`, `edit`, `write`, plus configured external commands. A tool is
+   `{name, description, parameters, snippet, guidelines, prepare?, execute}` and knows nothing about permissions. Errors are
+   results for the model. A model with `supports_function_calling === false` runs tool-free with a warning.
+6. **Permissions** (`src/permissions.js`): decided from the user's config and flags, never by asking, never from the project
+   directory. Default `full`. The path that was checked is the path the tool opens. It is a policy, not a sandbox.
+7. **Transcript** (`src/transcript.js`, `src/messages.js`): pi's session format, version 3, append-only JSONL. Files must stay
+   loadable by pi's `SessionManager`. What the model sees is derived from the file on every request; repairs (unanswered calls,
+   failed replies) are made in memory only. Do not add entry types or change field meanings. One writer per session.
+8. **Compaction** (`src/compaction.js`): a summary entry; nothing is removed from the file. Never cut between a tool call and its
+   result. A failed compaction is a warning, and is not tried again in the same turn.
+9. **Secrets**: known key values are redacted (`src/redact.js`) from tool results and errors before they are stored, sent or
+   printed. Never print a key value; name its variable.
 
 ## Provider routing (catalog routes)
 
-- A catalog record with `miniplayer: {id, provider, model, sdk, base_url, key_env}` (lmprice) is
-  routed from that field alone in `src/providers.js` (`catalogRoute`): sdk -> AI SDK factory,
-  baseURL = config `provider.<p>.baseURL` > `OLLAMA_HOST`+/v1 (ollama) > record `base_url` > SDK
-  default, apiKey = `env[key_env]` > config `provider.<p>.apiKey` (discouraged), `key_env: null` =
-  keyless. Do not add provider knowledge on this path.
-- Selectors match `miniplayer.id` first (`src/catalog.js findSelectorMatches`); `<provider>/<model>`
-  passes through for any catalog-routed provider (`createRoutedPassthroughRecord`).
-- `LITELLM_PROVIDERS` + `createPassthroughRecord` are the fallback for records without the column
-  (old caches, fixtures); their routes must stay unchanged (the existing provider tests pin them).
+- The catalog's `miniplayer: {id, provider, model, sdk, base_url, key_env}` column is the only source of routing
+  (`src/providers.js`): sdk -> AI SDK factory, baseURL = config `provider.<p>.baseURL` > `OLLAMA_HOST`+/v1 (ollama) >
+  record `base_url` > SDK default, apiKey = `env[key_env]` > config `provider.<p>.apiKey` (discouraged), `key_env: null` =
+  keyless. Do not add provider knowledge.
+- Model ids are always `<provider>/<model>` (`src/selector.js`). A listed `miniplayer.id` matches; an unlisted model of a routed
+  provider passes through; anything else fails with suggestions. No matching on other id fields.
 - `llmproxy/<provider>/<model>` is handled before the catalog (`createProxyRecord`, `proxyRoute`): address from
-  `LLMPROXY_URL`, key from `LLMPROXY_KEY` only. Never fall back to a provider's own key there.
-- Errors name the env var to export, never a key value. `miniplayer providers` / `models --routed`
-  report key_set yes/no/keyless only.
+  `LLMPROXY_URL`, key from `LLMPROXY_KEY` only. Never fall back to a provider's own key there. llmproxy refuses request
+  fields it does not know, so run the live check through it after adding one.
+- OpenAI is called with `store: false`; reasoning is replayed to the model that wrote it, on every route.
+- `miniplayer providers` / `models --routed` report key_set yes/no/keyless only.
 
 ## Running Tests
 
@@ -71,7 +66,9 @@ All tests are hermetic and run via Node's native test runner without network or 
 npm test
 ```
 
-Unit tests use `tests/fixtures/faketool.js` to simulate external tools, and mock OpenAI/catalog responses locally.
+`tests/helpers.js` has the shared fakes: catalog records, an OpenAI-compatible server, an ACP client. `mock/Tools` is a model
+that calls the tools given in the prompt as JSON (`[{"name": "read", "input": {"path": "x"}}]`). `scripts/test.js` points
+`MINIPLAYER_HOME` at a temporary directory; set it yourself when running one test file directly.
 
 ## Adding a Tool to Configuration
 
@@ -90,12 +87,13 @@ Add an entry to `~/.config/miniplayer/config.json`:
 }
 ```
 
-Tool names are sanitized to `[a-zA-Z0-9_-]`. The command must be an executable binary in `$PATH` or an absolute path.
+Tool names are sanitized to `[a-zA-Z0-9_-]` and may not be those of built-in tools. The command must be an executable binary in `$PATH` or an absolute path.
 
 ## Live check
 
 `node scripts/live-check.mjs [member ...]` runs a few tiny paid prompts per provider whose key is set (`--list` shows the
-members). It uses an empty config and its own session store. Run it after a change to routing, sessions or requests.
+members). It uses an empty config and its own session store. Run it after a change to routing, sessions,
+tools or requests. `--keep` leaves the session files for inspection.
 
 ## Manual Ollama Verification
 
@@ -115,4 +113,4 @@ Miniplayer implements ACP JSON-RPC over stdin/stdout:
 miniplayer acp -m ollama/qwen2.5:14b
 ```
 
-Send JSON-RPC requests (`initialize`, `session/new`, `session/prompt`, `session/cancel`). To test offline without API keys or models, use synthetic mock selectors such as `-m mock/Echo` or `-m mock/Adder`.
+Send JSON-RPC requests (`initialize`, `session/new`, `session/load`, `session/prompt`, `session/cancel`). To test offline without API keys or models, use synthetic mock selectors such as `-m mock/Echo` or `-m mock/Adder`.

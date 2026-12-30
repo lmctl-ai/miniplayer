@@ -2,17 +2,24 @@
 
 Documentation: [Quick reference](https://www.lmctl.com/tools/miniplayer/) · [LLM skill](https://www.lmctl.com/tools/miniplayer/skill.html) · [Guide](https://www.lmctl.com/tools/miniplayer/guide.html) · [Reference](https://www.lmctl.com/tools/miniplayer/reference.html)
 
-`miniplayer` is a fast, lightweight Node 20+ CLI harness for language models built on one core principle:
-**PROMPT IN, TEXT OUT**. It has no concept of skills or autonomous tool dependencies; it does not depend
-on LLM provider tool-calling support, so it works reliably with weak local models (such as `ollama/qwen2.5:14b`
-running without tool use).
+`miniplayer` is a small Node 20+ command line harness for language models. It has two halves:
 
-In the `lmscript`-driven setting, the script decides everything: it runs tools, probes, and builds deterministically,
-and puts the results directly into the prompt; miniplayer only interprets.
+1. **`run` and `classify`: prompt in, text out.** The model gets exactly the prompt you pass. No tools, no
+   context files, no preamble. Made for scripts, and reliable with weak local models such as `ollama/qwen2.5:14b`.
+2. **`chat` and `acp`: a coding agent.** The model can read, edit and write files and run commands, under a
+   permission level you choose. Every conversation is stored and can be resumed.
 
-The core product story:
-1. **Pure classifier & interpreter for `lmscript`** (stdin/file in, text/JSON out): fully deterministic, tool-free, and ideal for automation.
-2. **Interactive assistant with external tools** (optional): accessible in interactive REPL (`chat`) and Agent Client Protocol (`acp`) when tools are configured.
+Any model of any provider in the catalog is selected by one id, `<provider>/<model>`.
+
+## Upgrading from 2.x
+
+- **`chat` and `acp` can now edit files and run commands by default.** Use `--permissions read-only`, `--permissions workspace`
+  or `--no-tools` for less, or set `permissions` in the config.
+- Model ids are always `<provider>/<model>`. Bare names fail with suggestions. This also applies to `model`, `pool` and aliases.
+- Sessions are stored in a new format. Sessions of 2.x are left where they are and cannot be resumed.
+- `durable-memory/index.md` in the prompt, notes at compaction and the wrap-up turn are off unless `"durableMemory": true`.
+- Context files are also read from parent directories and the config directory, and `CLAUDE.md` counts.
+- `--compact` on `run` and the `source` column of `miniplayer providers` are gone. `--system` no longer turns tools off.
 
 ## Install
 
@@ -72,6 +79,8 @@ Miniplayer operates **online-first with a local cache**:
   validation falls back **silently** to the existing valid cache on disk. A failed download never corrupts
   or replaces a good cache. If no valid cache exists and no network is available, miniplayer exits with
   an error naming the URL, the cache directory, and the `MINIPLAYER_CATALOG` escape hatch.
+* **Shared with lmctl**: a fresh copy in lmctl's own cache (`$LMCTL_HOME`, default `~/.lmctl`) is used first, without a
+  download. miniplayer never writes there.
 * **Pinned local catalog**: Set `MINIPLAYER_CATALOG=/path/to/model_list.json` to pin to a
   specific local file. Pinning disables network checks and cache lookups entirely, ensuring deterministic
   and reproducible behavior in offline and test environments.
@@ -89,12 +98,11 @@ miniplayer models --routed --provider xai --json
 ```
 
 How it works: each catalog record miniplayer can call directly carries a ready-made route in its
-`miniplayer` field (`{id, provider, model, sdk, base_url, key_env}`, published by lmprice). The
-`-m` selector matches `miniplayer.id` first (for example `anthropic/claude-opus-5-5`,
-`openai/gpt-6`, `gemini/gemini-3-pro`, `together_ai/meta-llama/...`, `openrouter/<gateway id>`,
-`ollama/qwen2.5`), then the other id fields. The route alone decides the SDK
-(`anthropic`, `openai`, `google` or `openai-compatible`), the base URL and the key env var, so
-miniplayer needs no provider table of its own.
+`miniplayer` field (`{id, provider, model, sdk, base_url, key_env}`, published by lmprice). `-m`, `model`,
+`pool` and aliases take that `id`, always `<provider>/<model>` (`anthropic/claude-opus-5-5`, `openai/gpt-6`,
+`together_ai/meta-llama/...`, `openrouter/<gateway id>`). A bare model name fails and suggests full ids.
+The route alone decides the SDK (`anthropic`, `openai`, `google` or `openai-compatible`), the base URL and the
+key env var, so miniplayer needs no provider table of its own.
 
 - **Brand-new models**: `<provider>/<any-model>` works for any provider the catalog routes, even if
   that exact model is not listed yet. An unknown provider fails with the list of known providers.
@@ -110,46 +118,41 @@ miniplayer needs no provider table of its own.
   model through an llmproxy server, which holds the provider keys and gives you one app key. Export
   `LLMPROXY_URL` (the server origin) and `LLMPROXY_KEY`. Supported providers: `openai`, `anthropic`,
   `ollama-cloud`, `deepseek` and `openrouter`. A provider's own key is never sent to the proxy.
-- **Older catalogs** (cached before the column existed, or pinned files without it) keep working
-  through the built-in table below (`source: built-in` in `miniplayer providers`).
+- **Older catalogs** without routes do not work. miniplayer says so and how to refresh the cache.
 
 ## Interaction modes
 
-### 1. Interactive REPL (`miniplayer` or `miniplayer chat`)
-
-When invoked on an interactive terminal (TTY) with no subcommands, or via `miniplayer chat`, miniplayer
-starts an interactive REPL session:
+### 1. Interactive chat (`miniplayer` or `miniplayer chat`)
 
 ```sh
 miniplayer
-miniplayer chat -m ollama/qwen2.5:14b
-miniplayer chat -m ollama/qwen2.5:14b --no-context-files
-miniplayer chat -m deepseek/deepseek-flash --system-file custom-sys.txt
+miniplayer chat -m deepseek/deepseek-flash
+miniplayer chat -m deepseek/deepseek-flash --permissions read-only
+miniplayer chat --session <id>                       # continue a stored conversation
+miniplayer chat -m ollama/qwen2.5:14b --no-tools --no-context-files
 ```
 
-- **Prompt**: Displays `> ` for user input. Empty lines are ignored.
-- **Tool tracing**: Emits single-line status traces to stderr for each tool invocation: `[tool] <name> <args...>`.
-- **Slash commands**:
-  - `/exit`: Ends the session cleanly and runs a final wrap-up turn (unless disabled).
-  - `/help`: Displays available slash commands and keybindings.
-  - `/compact`: Triggers manual context compaction.
-- **Turn cancellation & interrupt**: On an interactive TTY, pressing `Ctrl-C` while a model turn or tool is running cancels that turn and returns immediately to the prompt. Pressing `Ctrl-C` while idle at the prompt closes the session cleanly (running a final wrap-up turn unless disabled) and exits with status 0.
-- **Wrap-up**: On exit (`/exit`, EOF, or idle `Ctrl-C`), miniplayer runs a final turn prompting the model to summarize critical session state into durable memory notes if necessary. Disable wrap-up via the `--no-wrapup` CLI flag or by setting `"wrapUp": false` in configuration.
-- **Non-TTY fallback**: Running `miniplayer` without arguments when stdin is piped (non-TTY) automatically routes to `run` mode reading the prompt from stdin.
+- Each tool call prints one line to stderr: `[tool] <name> <command, path or args>`.
+- `/compact` summarises the conversation so far, `/help` lists the commands, `/exit` leaves.
+- `Ctrl-C` cancels a running turn, including its commands; at the prompt it leaves.
+- On exit the session id is printed to stderr. Without `-m`, `--session` keeps the model that answered last.
+- `--wrapup` asks the model, on exit, to save what is worth keeping into `durable-memory/` (see "Durable memory").
+- `miniplayer` without arguments and with piped stdin is `miniplayer run`.
 
 ### 2. Pure one-shot prompt (`miniplayer run`)
 
 Execute a single prompt and exit immediately after receiving the response. `run` is **pure**: it never sends tools to the provider, includes no cwd preamble, and reads no context files. The model receives strictly the prompt given:
 
 ```sh
-miniplayer run -m gpt-5-nano "Summarize this repository in three bullets"
+miniplayer run -m openai/gpt-5-nano "Summarize this repository in three bullets"
 cat prompt.txt | miniplayer run -m ollama/qwen2.5:14b
 miniplayer run -m ollama/qwen2.5:14b --file prompt.txt
 miniplayer run -m deepseek/deepseek-flash --system "You are an expert editor." "Review this diff"
 miniplayer run -m ollama/qwen2.5:14b --system-file sys.txt < input.txt
 ```
 
-One-shot runs do not trigger wrap-up by default. You can opt in to wrap-up by passing the `--wrapup` flag.
+A one-shot run is stored only when you ask for it: `miniplayer run --session new --json "..."` returns a session id
+and `miniplayer run --session <id> "..."` continues it (see `examples/example2`).
 
 ### 3. Pure response classification (`miniplayer classify`)
 
@@ -157,7 +160,7 @@ Classify a response from stdin or a file without tools or extra system material:
 
 ```sh
 printf '%s\n' 'The assigned fix is complete; send the next task.' |
-  miniplayer classify -m claude-haiku-4-5
+  miniplayer classify -m anthropic/claude-haiku-4-5
 miniplayer classify -m ollama/qwen2.5:14b --file response.txt
 miniplayer classify -m ollama/qwen2.5:14b --system "Custom classification rules" --file response.txt
 ```
@@ -178,101 +181,110 @@ miniplayer acp -m deepseek/deepseek-flash --no-context-files
 miniplayer acp -m deepseek/deepseek-flash --system-file agent-prompt.txt
 ```
 
-ACP sessions initialize with dynamic system prompts (cwd preamble, tool outlines via parallel `--list`,
-`AGENTS.md`, and `durable-memory/index.md`), execute configured external tools, and run context compaction
-when conversations approach model token limits.
+Supported: `session/new`, `session/load` (replays the conversation as updates), `session/resume`, `session/prompt`,
+`session/cancel`, and `session/update` notifications for text and tool calls. `acp` takes the same `--permissions`,
+`--no-tools`, `--system` and `--no-context-files` options as `chat`. miniplayer never asks the client for permission:
+what the level does not allow is refused. MCP servers and image prompts are not supported.
 
-## Who decides the initial prompt (precedence)
+## Tools
 
-Miniplayer follows strict precedence for constructing the system prompt:
+`chat` and `acp` have four built-in tools, close to those of the [pi](https://github.com/earendil-works/pi) agent:
 
-1. **Level 1 — Explicit caller override (`--system <text>` or `--system-file <path>`)**:
-   The caller owns the system prompt completely. Miniplayer injects **nothing else**: no cwd preamble, no tool outlines, and no context files. Supported across `run`, `classify`, `chat`, and `acp`.
-2. **Level 2 — Context files (`AGENTS.md` and `durable-memory/index.md`)**:
-   Context files are optional reference material:
-   - In `run` and `classify`: Context files are **always OFF**.
-   - In `chat` and `acp`: Context files are **ON by default**, but can be disabled via the `--no-context-files` CLI flag or by configuring `"contextFiles": false` in `~/.config/miniplayer/config.json`.
-   - Missing context files are never an error (silently omitted).
-3. **Level 3 — Configured tool outlines**:
-   Outlines via `<command> --list` are gathered **only in interactive `chat` and `acp` sessions**, and only if the `tools` array in configuration is non-empty. `run` and `classify` never generate tool outlines or send tools.
-4. **Default fallback**:
-   If no system override is provided, interactive sessions receive the directory preamble, tool outlines (if tools are configured), and context files (if enabled). Pure `run` and `classify` receive no system prompt unless `--system` or `--system-file` is specified.
+| Tool | Does |
+| --- | --- |
+| `read` | Reads a text file (up to 2000 lines or 50 KB at a time) or an image |
+| `edit` | Replaces exact pieces of text; several edits of one file go in one call |
+| `write` | Creates or replaces a file |
+| `bash` | Runs a command, with a timeout; the whole process group is stopped on timeout or cancel |
 
-## External tools
+A failed or refused call is an error result for the model, and the turn goes on. A turn ends after 100 model steps
+(`maxSteps`). `--no-tools` turns all tools off. A model whose catalog entry says it cannot call tools runs without
+them, with a warning. On Windows, `bash` needs Git Bash.
 
-Miniplayer has **no built-in tools**. Tools are an **optional feature** active only when declared in
-`~/.config/miniplayer/config.json` (or `$MINIPLAYER_CONFIG`) AND the session is interactive (`chat` or `acp`).
-In pure `run` and `classify` modes, miniplayer never exposes or sends tools to the provider.
+### Permissions
 
-Permissions and execution policies live within each standalone tool executable; miniplayer discovers tool outlines
-via parallel `--list` calls and invokes tools directly as child processes. If no tools are configured, miniplayer
-operates with zero tools.
+miniplayer never asks. The level is set before the session starts, by `--permissions <level>` or in the config file:
 
-### Function calling capability check
+| Level | `read` | `edit`, `write` | `bash`, external tools |
+| --- | --- | --- | --- |
+| `read-only` | session directory and `roots` | no | no |
+| `workspace` | session directory and `roots` | session directory and `roots` | no |
+| `full` (default) | anywhere | anywhere | yes |
 
-Miniplayer respects model catalog metadata. If a model's catalog entry specifies `capabilities.supports_function_calling === false`,
-miniplayer **never** attempts to send tools to that model. If tools are configured, miniplayer prints a clear warning to stderr:
+```json
+{
+  "permissions": {
+    "level": "workspace",
+    "roots": ["~/shared-notes"],
+    "tools": { "bash": "allow", "write": "deny" }
+  }
+}
 ```
-warning: Model <model_id> does not support tool calling; running without tools.
-```
-and executes the session tool-free. This allows weak local models (such as `ollama/qwen2.5:14b`) to run reliably without
-failing on unsupported tool-calling schemas.
 
-### Configuration
+- `tools` changes the answer for one tool. `deny` always holds. With `--permissions`, a configured `allow` cannot go
+  beyond the level of the flag.
+- Below `full`, the model cannot change miniplayer's own config file or stored sessions.
+- Settings are read from your config and flags only, never from the project directory.
+- **This is a policy, not a sandbox.** At `full`, the default, the model can do whatever your user account can. Once
+  `bash` is allowed, the path limits are only advice. For untrusted input or repositories, use `read-only` or a container.
+- Known API keys (the catalog's key variables, `LLMPROXY_KEY`, keys in the config) are replaced by `[redacted]` in tool
+  results and errors. Commands still inherit your environment.
 
-Tools are declared in the `tools` array as command strings or objects:
+### External tools
+
+Your own command line tools can be added in the config, as a command or an object:
 
 ```json
 {
   "tools": [
     "git",
-    {
-      "name": "lmgit",
-      "command": "/usr/local/bin/lmgit",
-      "brief": "Git operations tool"
-    }
+    { "name": "lmgit", "command": "/usr/local/bin/lmgit", "brief": "Git operations tool" }
   ]
 }
 ```
 
-Tool names are normalized to `[a-zA-Z0-9_-]`.
+The model calls them with `args` and optional `stdin`. They run directly, without a shell, in the session directory.
+If the tool prints a list of operations for `--list`, the prompt includes it. Standard output is capped at 256 KiB and
+standard error at 64 KiB. A name may not be that of a built-in tool.
 
-### Security and execution model
+## What the model is told
 
-1. **Direct child process execution**: Tools are spawned directly using `child_process.spawn(command, args, { shell: false })`. No shell is invoked, preventing shell interpolation and command injection vulnerabilities.
-2. **Process group isolation and clean cancellation**: On POSIX, each tool is launched in a detached process group; cancellation sends SIGTERM and escalates to SIGKILL after 250 ms. Windows uses `taskkill /T /F` for the process tree. Explicit JavaScript file paths (`.js`, `.mjs`, `.cjs`) run through the current Node executable on every OS, without a shell or dependence on shebang support.
-3. **Bounded I/O**: Standard output is capped at 256 KiB and standard error at 64 KiB. If limits are exceeded, remaining output is drained and discarded, and the tool result includes `truncated: true`.
-4. **Resilient error handling**: Missing binaries (`ENOENT`) or spawn failures return structured tool error responses back to the model rather than crashing miniplayer.
+- `run`, `classify`: nothing but your prompt, and `--system` if given.
+- `chat`, `acp`: a short preamble, the tools and how to use them, your context files, the model and the directory.
+- `--system <text>` or `--system-file <path>` replaces all of that, in every command. Tools stay available in `chat`
+  and `acp` unless you add `--no-tools`.
 
-## Levels and roles
+Context files are looked for in the config directory, then in every directory from the filesystem root down to the
+session directory. In each one the first of `AGENTS.override.md`, `AGENTS.md` and `CLAUDE.md` is used, up to 32 KiB.
+They are read again at every turn. Turn them off with `--no-context-files` or `"contextFiles": false`.
 
-Miniplayer is designed as a focused assistant and interpreter rather than a monolithic autonomous coder:
+## Sessions
 
-1. **Level 1 — No tools (Default)**: Classifier, summarizer, direct interpreter, or conversational assistant. Safe for unprivileged execution, rapid routing, and local models.
-2. **Level 2 — Read-only inspection (`lmtools`, `lmprobe`)**: Inspector, code reviewer, and test failure analyzer. Can examine filesystem state, schemas, and probe diagnostic endpoints without mutation side-effects.
-3. **Level 3 — Extended toolsets (`lmgit`, `lmgh`, `lmaws`, etc.)**: Coder's assistant, ticket updater, and operational helper.
+```sh
+miniplayer sessions             # sessions of this directory: id, time, model, messages, first message
+miniplayer sessions --json
+```
 
-Miniplayer is an interactive helper and reasoning component, not a standalone build-and-test runner. Heavy or risky workflows (such as repository-wide builds, deployments, or deterministic scripting) are driven by orchestrators like `lmscript`, which run deterministic recipes and pass outputs to miniplayer for interpretation and guidance.
+- Sessions are JSON Lines files in the session format of pi (version 3), one message per line, written as the
+  conversation happens: `<home>/sessions/--<directory>--/<time>_<id>.jsonl`, readable only by you. `<home>` is
+  `$MINIPLAYER_HOME`, else `$XDG_DATA_HOME/miniplayer`, else `~/.local/share/miniplayer`.
+- They hold everything the model saw and did, including file contents and command output.
+- A session can only be continued in the directory it was started in, by one process at a time.
+- An interrupted turn can be continued: a tool call without a result is reported to the model as such.
 
-## Session resume and context compaction
+### Context compaction
 
-One-shot runs can resume too: `miniplayer run --session new --json "..."` returns a session id and
-`miniplayer run --session <id> "..."` continues it (see `examples/example2`).
+When a conversation nears the model's context window, miniplayer asks the model for a summary of the older part and
+continues with the summary and the recent messages. The full conversation stays in the session file. It starts at the
+window minus 16384 tokens (or a quarter of a small window) and keeps about the last 20000. If it fails, the
+session continues uncompacted, with a warning. For a model the catalog does not list, set its window:
+`"contextWindow": {"ollama/qwen2.5:14b": 32768}`; otherwise 100000 is assumed.
 
-ACP sessions can be resumed across process restarts (`session/load`, `session/resume`; `loadSession: true`).
-The store keeps each completed turn's text, so a resumed session rebuilds its history from those turns, in the
-same working directory only. Tool steps inside a turn are not replayed, and a compaction summary is not
-persisted. `session/load` also replays the stored turns as updates, as ACP requires. Inside live REPL and ACP
-sessions, long-running conversations are managed through dynamic context compaction:
+### Durable memory
 
-- **Compaction threshold**: Evaluated before each model request. Context token usage is estimated from
-  provider usage metadata or character heuristics (`chars / 4`). If usage exceeds 70% of the model's
-  context window (configurable via `compact.thresholdRatio` or `compact.thresholdTokens`, fallback 100,000
-  tokens), compaction is triggered.
-- **Compaction turn**: Miniplayer calls the model without tools, requesting a JSON object with `{ summary, notes }`.
-- **Context pruning**: All but the last two user turns are replaced with `Context summary: <summary>`. The last two user turns are retained verbatim to preserve immediate conversational context.
-- **Durable memory update**: The generated `notes` are written to `durable-memory/<timestamp>-session-notes.md`, and a pointer is automatically appended to `durable-memory/index.md`.
-- **Failure tolerance**: If compaction fails, miniplayer falls back to the uncompacted context with a stderr warning.
+With `"durableMemory": true`, sessions share notes through the project: `durable-memory/index.md` is part of the
+prompt, compaction also writes a `durable-memory/<time>-session-notes.md` and links it in the index, and `chat` ends with
+a wrap-up turn. Off by default.
 
 ## Configuration file
 
@@ -285,52 +297,35 @@ Example configuration:
 {
   "model": "deepseek/deepseek-flash",
   "requestTimeoutMs": 60000,
-  "wrapUp": true,
-  "contextFiles": true,
-  "compact": {
-    "thresholdRatio": 0.7,
-    "thresholdTokens": 100000
-  },
-  "tools": [
-    "git",
-    "lmgit"
-  ],
-  "provider": {
-    "deepseek": { "apiKey": "..." }
-  }
+  "permissions": { "level": "workspace" },
+  "tools": ["git"],
+  "contextWindow": { "ollama/qwen2.5:14b": 32768 }
 }
 ```
 
 ### Config options
 
-- `model`: Default model selector string.
-- `pool`: Array of model selectors to try in sequence or randomly.
-- `poolOrdered`: When `true`, candidates in `pool` are tried in strict order rather than shuffled.
-- `requestTimeoutMs`: Request timeout in milliseconds for one-shot commands (default 60,000 ms).
-- `wrapUp`: Boolean controlling whether REPL exit runs a durable-memory wrap-up turn (default `true`).
-- `contextFiles`: Boolean controlling whether interactive sessions (`chat`, `acp`) include `AGENTS.md` and `durable-memory/index.md` (default `true`).
-- `compact`: Object with `thresholdRatio` (float, default 0.7) and/or `thresholdTokens` (integer) to control when context compaction triggers.
-- `tools`: Array of tool command strings or `{ name, command, brief }` objects.
-- `provider`: Map of provider credentials and settings (e.g., `apiKey`, `baseURL`).
+- `model`: default model id.
+- `pool`: model ids to choose from. If one is rate-limited or unreachable, the next is tried, until a turn's first
+  reply has arrived.
+- `poolOrdered`: try `pool` in order instead of shuffled.
+- `aliases`: map of your own names to model ids.
+- `requestTimeoutMs`: request timeout of `run` and `classify` (default 60000). `chat` and `acp` have none.
+- `permissions`: see "Permissions".
+- `tools`: external tools, see "External tools".
+- `maxSteps`: model steps in one turn (default 100).
+- `contextFiles`: read context files in `chat` and `acp` (default `true`).
+- `contextWindow`: map of model id to context window in tokens.
+- `compact`: `thresholdTokens`, or `thresholdRatio` of the window, replaces the point where compaction starts.
+- `durableMemory`: see "Durable memory" (default `false`).
+- `wrapUp`: run the wrap-up turn when `chat` ends (default: the value of `durableMemory`).
+- `provider`: per provider `baseURL`, and `apiKey` (discouraged; use the environment).
 
-### Provider credentials and environment variables
+### Provider credentials
 
-With a current catalog the route's `key_env` names the variable (see "Zero-config providers";
-`miniplayer providers` lists them). The table below is the built-in fallback for catalog records
-without a route. Environment variables take precedence over config credentials:
-
-| Route | Supported catalog provider | Environment variable |
-| --- | --- | --- |
-| OpenRouter | every `source: "openrouter"` row | `OPENROUTER_API_KEY` |
-| LiteLLM / OpenAI | `openai`, `chatgpt` | `OPENAI_API_KEY` |
-| LiteLLM / Anthropic | `anthropic` | `ANTHROPIC_API_KEY` |
-| LiteLLM / Google | `gemini`, `google` | `GOOGLE_GENERATIVE_AI_API_KEY` |
-| LiteLLM / Moonshot | `moonshot` | `MOONSHOT_API_KEY` |
-| LiteLLM / DeepSeek | `deepseek` | `DEEPSEEK_API_KEY` |
-| Local Ollama | `ollama` | `OLLAMA_HOST` (optional; no API key) |
-
-Ollama defaults to `http://localhost:11434/v1`. Set `OLLAMA_HOST` to the server origin (such as
-`http://172.18.32.1:11434`). A configured `provider.ollama.baseURL` overrides the derived URL.
+The route's `key_env` names the environment variable; `miniplayer providers` lists them. The environment wins over
+`provider.<name>.apiKey` in the config. Ollama needs no key and defaults to `http://localhost:11434/v1`; `OLLAMA_HOST`
+is the server origin, and a configured `provider.ollama.baseURL` wins over it.
 
 ## Using ACP in lmctl Teamfiles
 
@@ -338,11 +333,10 @@ Miniplayer integrates directly with `lmctl` as an ACP provider. You can configur
 inside an `lmctl` Teamfile:
 
 ```
-_MEMBER_ alias=Worker provider=miniplayer model=anthropic/claude-3-5-sonnet sessiondir=.
+_MEMBER_ alias=Worker provider=miniplayer model=anthropic/claude-haiku-5-5 sessiondir=.
 ```
 
-In `lmctl`, the miniplayer profile invokes `miniplayer acp`. Configured tools from `~/.config/miniplayer/config.json`
-are made available to the member, and conversation turns are processed through ACP JSON-RPC.
+In `lmctl`, the miniplayer profile runs `miniplayer acp`.
 
 ## Commands reference
 
@@ -388,7 +382,8 @@ Run the hermetic test suite:
 npm test
 ```
 
-Unit tests use fixtures such as `tests/fixtures/faketool.js` to simulate external tools, and do not make network calls.
+The tests make no network calls. `node scripts/live-check.mjs [member ...]` sends a few small paid prompts to each provider
+whose key is set, including a tool session that writes and edits a file, resumes, and has a call refused.
 
 ## Manual check with local Ollama
 
@@ -418,13 +413,13 @@ POSIX permission-bit assertions and the Python `pty` Ctrl-C integration fixture 
 Releases are triggered on-demand via the dispatch-only GitHub Actions workflow on `main` (publication is refused on other branches, and tags are pinned to the exact commit SHA tested and built):
 
 ```sh
-# Dispatch next patch release (e.g. v2.0.0 -> v2.0.1)
+# Dispatch next patch release (e.g. v3.0.0 -> v3.0.1)
 gh workflow run release.yml -R lmctl-ai/miniplayer
 
 # Or dispatch with an explicit version tag
-gh workflow run release.yml -R lmctl-ai/miniplayer -f release_tag=v2.0.0
+gh workflow run release.yml -R lmctl-ai/miniplayer -f release_tag=v3.0.0
 ```
 
 ## License
 
-MIT, copyright Lattice Systems LLC; see `LICENSE`.
+MIT, copyright Lattice Systems LLC; see `LICENSE`. Parts are adapted from pi; see `THIRD_PARTY_NOTICES.md`.
