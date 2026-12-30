@@ -9,7 +9,7 @@ const fixturePath = fileURLToPath(new URL('./fixtures/catalog.json', import.meta
 
 test('loads the versioned catalog fixture without the production catalog', async () => {
   const records = await loadCatalog(fixturePath);
-  assert.equal(records.length, 5);
+  assert.equal(records.length, 7);
 });
 
 test('filters chat models by source, provider, and maximum input price', async () => {
@@ -28,25 +28,16 @@ test('filters chat models by source, provider, and maximum input price', async (
   );
 });
 
-test('resolves exactly one model across supported selector fields', async () => {
+test('resolves a listed model by its full id', async () => {
   const records = await loadCatalog(fixturePath);
-  assert.equal(resolveCallableModel(records, 'unique').record.record_id, 'litellm:unique-model');
-});
-
-test('rejects selectors with zero matches', async () => {
-  const records = await loadCatalog(fixturePath);
-  assert.throws(() => resolveCallableModel(records, 'missing'), /No model matches selector/);
-});
-
-test('rejects selectors with more than one matching record', async () => {
-  const records = await loadCatalog(fixturePath);
-  assert.throws(() => resolveCallableModel(records, 'shared'), /ambiguous \(2 matches/);
+  assert.equal(resolveCallableModel(records, 'openai/unique-model').record.record_id, 'litellm:unique-model');
+  assert.throws(() => resolveCallableModel(records, 'missing'), /No model matches/);
 });
 
 test('resolves aliases before exact catalog lookup', async () => {
   const records = await loadCatalog(fixturePath);
-  const result = resolveCallableModel(records, 'cheap', { cheap: 'vendor/fast' });
-  assert.equal(result.selector, 'vendor/fast');
+  const result = resolveCallableModel(records, 'cheap', { cheap: 'openrouter/vendor/fast' });
+  assert.equal(result.selector, 'openrouter/vendor/fast');
   assert.equal(result.record.record_id, 'openrouter:vendor/fast');
 });
 
@@ -59,7 +50,7 @@ test('a missing catalog error says how to supply one', async () => {
 
 test('a catalog can be pinned via MINIPLAYER_CATALOG or its legacy alias', async () => {
   const viaNew = await loadCatalog({ env: { MINIPLAYER_CATALOG: fixturePath } });
-  assert.equal(viaNew.length, 5);
+  assert.equal(viaNew.length, 7);
   const viaLegacy = await loadCatalog({ env: { MINIPLAYER_LMPRICE_CATALOG: fixturePath } });
-  assert.equal(viaLegacy.length, 5);
+  assert.equal(viaLegacy.length, 7);
 });

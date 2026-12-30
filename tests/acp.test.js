@@ -6,6 +6,7 @@ import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import { AcpAgent, serveAcp } from '../src/acp.js';
 import { SessionStore } from '../src/session-store.js';
+import { routed } from './helpers.js';
 import { generateFromSelection } from '../src/pool.js';
 
 function setup(t, generate = async ({ prompt: text, onResult, record }) => {
@@ -16,7 +17,7 @@ function setup(t, generate = async ({ prompt: text, onResult, record }) => {
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
   const store = new SessionStore(cwd);
   const updates = [];
-  const runtime = { env: { MINIPLAYER_HOME: cwd }, loadConfig: async () => ({}), loadCatalog: async () => [], generate, random: () => 0 };
+  const runtime = { env: { MINIPLAYER_HOME: cwd }, loadConfig: async () => ({}), loadCatalog: async () => [routed('ollama/test')], generate, random: () => 0 };
   const agent = new AcpAgent({ store, runtime, model: 'ollama/test', send: value => updates.push(value) });
   return { cwd, store, updates, runtime, agent };
 }
@@ -126,7 +127,7 @@ test('cancel persists the input with aborted status and available usage', async 
 test('explicit cancellation cannot fail over to another model', async () => {
   const controller = new AbortController(); let attempts = 0;
   await assert.rejects(generateFromSelection({
-    config: { pool: ['ollama/one', 'ollama/two'], poolOrdered: true }, records: [], signal: controller.signal,
+    config: { pool: ['ollama/one', 'ollama/two'], poolOrdered: true }, records: [routed('ollama/test')], signal: controller.signal,
     generate: async () => { attempts++; controller.abort(); throw new Error('request aborted'); },
   }), /abort/i);
   assert.equal(attempts, 1);
@@ -177,14 +178,14 @@ test('provider error preserves the input with failed status and no invented outp
 
 test('mock Echo is exact and mock Adder retains state across ACP turns', async t => {
   const { cwd, store, updates } = setup(t);
-  const echoAgent = new AcpAgent({ store, runtime: { env: { MINIPLAYER_HOME: cwd }, loadConfig: async () => ({}), loadCatalog: async () => [], random: () => 0 }, model: 'mock/Echo', send: value => updates.push(value) });
+  const echoAgent = new AcpAgent({ store, runtime: { env: { MINIPLAYER_HOME: cwd }, loadConfig: async () => ({}), loadCatalog: async () => [routed('ollama/test')], random: () => 0 }, model: 'mock/Echo', send: value => updates.push(value) });
   await initialize(echoAgent);
   const echo = await echoAgent.handle('session/new', { cwd, mcpServers: [] });
   await echoAgent.handle('session/prompt', prompt(echo.sessionId, '  hello 🌍\n'));
   await echoAgent.handle('session/prompt', prompt(echo.sessionId, 'two\twords'));
   assert.deepEqual(store.load(echo.sessionId).turns.map(turn => turn.output.text), ['  hello 🌍\n', 'two\twords']);
 
-  const adderAgent = new AcpAgent({ store, runtime: { env: { MINIPLAYER_HOME: cwd }, loadConfig: async () => ({}), loadCatalog: async () => [], random: () => 0 }, model: 'mock/Adder', send: value => updates.push(value) });
+  const adderAgent = new AcpAgent({ store, runtime: { env: { MINIPLAYER_HOME: cwd }, loadConfig: async () => ({}), loadCatalog: async () => [routed('ollama/test')], random: () => 0 }, model: 'mock/Adder', send: value => updates.push(value) });
   await initialize(adderAgent);
   const { sessionId } = await adderAgent.handle('session/new', { cwd, mcpServers: [] });
   await adderAgent.handle('session/prompt', prompt(sessionId, '2'));
@@ -200,7 +201,7 @@ test('mock Echo is exact and mock Adder retains state across ACP turns', async t
 
 test('mock Adder rejects invalid input without changing its accumulator', async t => {
   const { cwd, agent, store } = setup(t);
-  const mockAgent = new AcpAgent({ store, runtime: { env: { MINIPLAYER_HOME: cwd }, loadConfig: async () => ({}), loadCatalog: async () => [], random: () => 0 }, model: 'mock/Adder', send: () => {} });
+  const mockAgent = new AcpAgent({ store, runtime: { env: { MINIPLAYER_HOME: cwd }, loadConfig: async () => ({}), loadCatalog: async () => [routed('ollama/test')], random: () => 0 }, model: 'mock/Adder', send: () => {} });
   await initialize(mockAgent);
   const { sessionId } = await mockAgent.handle('session/new', { cwd, mcpServers: [] });
   await mockAgent.handle('session/prompt', prompt(sessionId, '4'));
@@ -275,7 +276,7 @@ test('a fresh ACP agent cannot prompt an old session ID from disk', async t => {
 test('mock ACP errors preserve deterministic status data', async t => {
   const { cwd, store } = setup(t);
   for (const [model, status, message] of [['RateLimit', 429, 'mock rate limit exceeded'], ['ServerError', 503, 'mock temporary server error']]) {
-    const agent = new AcpAgent({ store, runtime: { env: { MINIPLAYER_HOME: cwd }, loadConfig: async () => ({}), loadCatalog: async () => [], random: () => 0 }, model: `mock/${model}`, send: () => {} });
+    const agent = new AcpAgent({ store, runtime: { env: { MINIPLAYER_HOME: cwd }, loadConfig: async () => ({}), loadCatalog: async () => [routed('ollama/test')], random: () => 0 }, model: `mock/${model}`, send: () => {} });
     await initialize(agent);
     const { sessionId } = await agent.handle('session/new', { cwd, mcpServers: [] });
     await assert.rejects(agent.handle('session/prompt', prompt(sessionId, 'test')), error => {
@@ -400,7 +401,7 @@ test('ACP session passes initial system prompt and triggers compaction on long s
     runtime: {
       env: { MINIPLAYER_HOME: cwd },
       loadConfig: async () => ({ compact: { thresholdTokens: 10 } }),
-      loadCatalog: async () => [],
+      loadCatalog: async () => [routed('ollama/test')],
       generate: async ({ system, prompt: p }) => {
         if (system) lastSystemPrompt = system;
         if (typeof p === 'string' && p.includes('"summary"') && p.includes('"notes"')) {

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -533,7 +533,7 @@ test('15. XDG_CACHE_HOME is respected when cacheDir is not specified', async () 
     });
 
     const records = await loadCatalog({
-      env: { XDG_CACHE_HOME: tempDir },
+      env: { XDG_CACHE_HOME: tempDir, LMCTL_HOME: join(tempDir, 'no-lmctl') },
       fetchImpl,
     });
 
@@ -694,10 +694,11 @@ test('a failed default load is not memoized, so a later call can recover', async
   const { join } = await import('node:path');
   const { loadCatalog, _resetCatalogMemoForTests } = await import('../src/catalog.js');
   const dir = mkdtempSync(join(tmpdir(), 'miniplayer-memo-'));
-  const saved = { fetch: globalThis.fetch, xdg: process.env.XDG_CACHE_HOME, pin: process.env.MINIPLAYER_CATALOG };
+  const saved = { fetch: globalThis.fetch, xdg: process.env.XDG_CACHE_HOME, lmctl: process.env.LMCTL_HOME, pin: process.env.MINIPLAYER_CATALOG };
   try {
     delete process.env.MINIPLAYER_CATALOG;
     process.env.XDG_CACHE_HOME = dir;
+    process.env.LMCTL_HOME = join(dir, 'no-lmctl');
     _resetCatalogMemoForTests();
     globalThis.fetch = async () => { throw new Error('offline'); };
     await assert.rejects(() => loadCatalog(), /Unable to load model catalog/);
@@ -712,8 +713,42 @@ test('a failed default load is not memoized, so a later call can recover', async
   } finally {
     globalThis.fetch = saved.fetch;
     if (saved.xdg === undefined) delete process.env.XDG_CACHE_HOME; else process.env.XDG_CACHE_HOME = saved.xdg;
+    if (saved.lmctl === undefined) delete process.env.LMCTL_HOME; else process.env.LMCTL_HOME = saved.lmctl;
     if (saved.pin !== undefined) process.env.MINIPLAYER_CATALOG = saved.pin;
     _resetCatalogMemoForTests();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a fresh lmctl cache with routes is used, is never written, and is skipped when stale or unusable', async () => {
+  const dir = createTempDir();
+  const lmctl = join(dir, 'lmctl', 'cache', 'lmprice');
+  const now = Date.parse('2026-12-30T12:00:00Z');
+  const write = (records, lastChecked) => {
+    mkdirSync(lmctl, { recursive: true });
+    writeFileSync(join(lmctl, 'model_list.json'), JSON.stringify({ schema_version: 1, records }));
+    writeFileSync(join(lmctl, 'meta.json'), JSON.stringify({ model_list: { etag: 'x', last_checked: lastChecked } }));
+  };
+  const fetchImpl = createMockFetch({
+    HEAD: async () => ({ ok: true, headers: mockHeaders({ etag: '"v1"' }) }),
+    GET: async () => ({ ok: true, headers: mockHeaders({ etag: '"v1"' }), text: async () => sampleCatalogJson }),
+  });
+  const load = () => loadCatalog({ env: { XDG_CACHE_HOME: dir, LMCTL_HOME: join(dir, 'lmctl') }, fetchImpl, now, ttlMs: 60_000 });
+  try {
+    const own = [{ record_id: 'from-lmctl', miniplayer: { id: 'a/b' } }];
+    write(own, '2026-12-30T11:59:30Z');
+    const before = readdirSync(lmctl).map((name) => [name, statSync(join(lmctl, name)).mtimeMs]);
+    assert.equal((await load())[0].record_id, 'from-lmctl');
+    assert.equal(existsSync(join(dir, 'miniplayer')), false, 'nothing downloaded');
+    assert.deepEqual(readdirSync(lmctl).map((name) => [name, statSync(join(lmctl, name)).mtimeMs]), before);
+
+    for (const [records, checked] of [[own, '2026-12-30T11:00:00Z'], [[{ record_id: 'no-routes' }], '2026-12-30T11:59:30Z']]) {
+      write(records, checked);
+      assert.equal((await load())[0].record_id, JSON.parse(sampleCatalogJson).records[0].record_id);
+    }
+    writeFileSync(join(lmctl, 'model_list.json'), '{half');
+    assert.equal((await load())[0].record_id, JSON.parse(sampleCatalogJson).records[0].record_id);
+  } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });

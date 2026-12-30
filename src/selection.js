@@ -4,10 +4,10 @@ export const BUILT_IN_POOL = Object.freeze([
   'ollama/qwen2.5:14b',
   'deepseek/deepseek-flash',
   'deepseek/deepseek-v4-flash-20260423',
-  'deepseek-chat',
-  'claude-haiku-4-5',
+  'deepseek/deepseek-chat',
+  'anthropic/claude-haiku-4-5',
   'gemini/gemini-3.7-flash',
-  'gpt-5-nano',
+  'openai/gpt-5-nano',
   'moonshot/kimi-latest-8k',
 ]);
 

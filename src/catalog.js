@@ -8,7 +8,6 @@ export const DEFAULT_CATALOG_URL = 'https://lmctl.com/dataset/model_list.json';
 export const DEFAULT_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
 const HEAD_TIMEOUT_MS = 1000;
 const GET_TIMEOUT_MS = 10000;
-const SELECTOR_FIELDS = ['gateway_id', 'vendor_model_id', 'source_model_id', 'canonical_slug'];
 
 let memoizedCatalog = null;
 
@@ -88,6 +87,16 @@ function isCacheFresh(cachedDocument, meta, now, ttlMs) {
   if (!Number.isFinite(lastCheckedMs)) return false;
   if (now < lastCheckedMs) return false;
   return (now - lastCheckedMs) < ttlMs;
+}
+
+/** lmctl keeps the same catalog fresh for itself. Read only: miniplayer never writes there. */
+function readLmctlCatalog(env, now, ttlMs) {
+  const dir = join(env.LMCTL_HOME || join(homedir(), '.lmctl'), 'cache', 'lmprice');
+  let meta;
+  try { meta = JSON.parse(readFileSync(join(dir, 'meta.json'), 'utf8'))?.model_list; } catch { return null; }
+  if (!isCacheFresh(true, meta, now, ttlMs)) return null;
+  const { document } = readCachedCatalog(dir);
+  return document?.records.some((record) => record?.miniplayer) ? document.records : null;
 }
 
 async function loadOnlineCatalog({ url, cacheDir, fetchImpl, now, ttlMs }) {
@@ -236,6 +245,10 @@ async function loadCatalogInternal(options = {}) {
     }
   }
 
+  // An explicit cacheDir names the one cache to use.
+  const shared = options.cacheDir ? null : readLmctlCatalog(env, now, ttlMs);
+  if (shared) return shared;
+
   const cacheDir = options.cacheDir || join(
     env.XDG_CACHE_HOME || join(homedir(), '.cache'),
     'miniplayer',
@@ -272,14 +285,25 @@ export function loadCatalog(options) {
   return loadCatalogInternal(options ?? {});
 }
 
-export function findSelectorMatches(records, selector) {
-  // lmprice's routed id (`miniplayer.id`, unique in the catalog) wins over the other id fields.
-  const routed = records.filter((record) => record?.miniplayer?.id === selector);
-  if (routed.length > 0) return routed;
-  // An OpenRouter row without a route (`miniplayer: null`) lost the id collision to a LiteLLM
-  // `openrouter/...` row; its bare `vendor/model` id must not capture a direct provider selector.
-  return records.filter((record) => !(record?.source === 'openrouter' && record.miniplayer === null)
-    && SELECTOR_FIELDS.some((field) => record[field] === selector));
+/** Up to `limit` routed ids that look like what the user typed: same model name first, then partial matches. */
+export function suggestModelIds(records, selector, limit = 5) {
+  const wanted = selector.toLowerCase();
+  const name = wanted.slice(wanted.lastIndexOf('/') + 1);
+  if (!name) return [];
+  const rank = ({ id, model }) => {
+    const known = model.toLowerCase();
+    if (known === wanted) return 0;
+    if (id.toLowerCase().endsWith(`/${wanted}`)) return 1;
+    if (known.slice(known.lastIndexOf('/') + 1) === name) return 2;
+    return known.includes(name) ? 3 : null;
+  };
+  return records
+    .filter((record) => record?.miniplayer?.id && record.miniplayer.model)
+    .map(({ miniplayer }) => ({ id: miniplayer.id, rank: rank(miniplayer) }))
+    .filter((entry) => entry.rank !== null)
+    .sort((a, b) => a.rank - b.rank || a.id.length - b.id.length || (a.id < b.id ? -1 : 1))
+    .slice(0, limit)
+    .map(({ id }) => id);
 }
 
 export function listChatModels(records, filters = {}) {

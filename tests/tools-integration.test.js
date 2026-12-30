@@ -7,6 +7,7 @@ import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { generateOneShot } from '../src/providers.js';
+import { routed } from './helpers.js';
 import { generateFromSelection } from '../src/pool.js';
 
 const faketool = fileURLToPath(new URL('./fixtures/faketool.js', import.meta.url));
@@ -28,7 +29,7 @@ test('live AI SDK loop executes an external tool and sends its result back to th
   const port = server.address().port;
   let metadata;
   const text = await generateOneShot({
-    record: { record_id: 'direct:ollama/fixture', source: 'litellm', provider: 'ollama', vendor_model_id: 'fixture' },
+    record: routed('ollama/fixture'),
     config: { tools: [faketool] },
     env: { OLLAMA_HOST: `http://127.0.0.1:${port}`, MINIPLAYER_REQUEST_TIMEOUT_MS: '5000' },
     cwd, prompt: 'Run faketool echo and report output', onResult: value => { metadata = value; },
@@ -45,7 +46,7 @@ test('pool does not retry after a tool has started and the model fails', async (
   await assert.rejects(generateFromSelection({
     explicitSelector: undefined,
     config: { pool: ['ollama/first', 'ollama/second'], poolOrdered: true },
-    records: [],
+    records: [routed('ollama/fixture')],
     cwd: process.cwd(),
     generate: async ({ onToolEvent }) => {
       attempts += 1;
@@ -59,7 +60,7 @@ test('pool does not retry after a tool has started and the model fails', async (
 test('pool does not retry after receiving a tool result even without its start event', async () => {
   let attempts = 0;
   await assert.rejects(generateFromSelection({
-    config: { pool: ['ollama/first', 'ollama/second'], poolOrdered: true }, records: [], cwd: process.cwd(),
+    config: { pool: ['ollama/first', 'ollama/second'], poolOrdered: true }, records: [routed('ollama/fixture')], cwd: process.cwd(),
     generate: async ({ onToolEvent }) => {
       attempts += 1;
       onToolEvent?.({ type: 'tool_result', toolName: 'faketool', toolCallId: 'known-result', result: { exit_code: 0 } });
@@ -71,7 +72,7 @@ test('pool does not retry after receiving a tool result even without its start e
 
 test('tool step exhaustion fails even when the intermediate step has text', async () => {
   await assert.rejects(generateOneShot({
-    record: { record_id: 'direct:ollama/fixture', source: 'litellm', provider: 'ollama', vendor_model_id: 'fixture' },
+    record: routed('ollama/fixture'),
     config: { tools: [faketool] }, env: { OLLAMA_HOST: 'http://127.0.0.1:1', MINIPLAYER_REQUEST_TIMEOUT_MS: '1000' },
     cwd: process.cwd(), prompt: 'loop',
     generateText: async options => {

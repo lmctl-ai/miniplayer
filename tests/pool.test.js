@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 
 import { loadCatalog } from '../src/catalog.js';
+import { routed } from './helpers.js';
 import { main } from '../src/index.js';
 import { createExecutionPlan, generateFromSelection, isFailoverError } from '../src/pool.js';
 
@@ -25,43 +26,13 @@ function memoryIo(input = '') {
 }
 
 function builtInCatalogRecords() {
-  return [
-    {
-      record_id: 'openrouter:deepseek/deepseek-v4-flash',
-      source: 'openrouter',
-      provider: 'deepseek',
-      mode: 'chat',
-      gateway_id: 'deepseek/deepseek-v4-flash',
-      vendor_model_id: null,
-      source_model_id: 'deepseek/deepseek-v4-flash',
-      canonical_slug: 'deepseek/deepseek-v4-flash-20260423',
-    },
-    {
-      record_id: 'litellm:deepseek-chat', source: 'litellm', provider: 'deepseek', mode: 'chat',
-      gateway_id: null, vendor_model_id: 'deepseek-chat', source_model_id: 'deepseek-chat', canonical_slug: null,
-    },
-    {
-      record_id: 'litellm:claude-haiku-4-5', source: 'litellm', provider: 'anthropic', mode: 'chat',
-      gateway_id: null, vendor_model_id: 'claude-haiku-4-5', source_model_id: 'claude-haiku-4-5', canonical_slug: null,
-    },
-    {
-      record_id: 'litellm:gemini/gemini-3.7-flash', source: 'litellm', provider: 'gemini', mode: 'chat',
-      gateway_id: null, vendor_model_id: 'gemini/gemini-3.7-flash', source_model_id: 'gemini/gemini-3.7-flash', canonical_slug: null,
-    },
-    {
-      record_id: 'litellm:gpt-5-nano', source: 'litellm', provider: 'openai', mode: 'chat',
-      gateway_id: null, vendor_model_id: 'gpt-5-nano', source_model_id: 'gpt-5-nano', canonical_slug: null,
-    },
-    {
-      record_id: 'litellm:moonshot/kimi-latest-8k', source: 'litellm', provider: 'moonshot', mode: 'chat',
-      gateway_id: null, vendor_model_id: 'moonshot/kimi-latest-8k', source_model_id: 'moonshot/kimi-latest-8k', canonical_slug: null,
-    },
-  ];
+  return ['deepseek/deepseek-chat', 'anthropic/claude-haiku-4-5', 'gemini/gemini-3.7-flash', 'openai/gpt-5-nano', 'moonshot/kimi-k2',
+    'ollama/qwen2.5'].map((id) => routed(id));
 }
 
 test('random pool selection always picks a member of the configured pool', async () => {
   const records = await fixtureRecords();
-  const config = { pool: ['vendor/fast', 'unique'] };
+  const config = { pool: ['openrouter/vendor/fast', 'openai/unique-model'] };
   for (const random of [() => 0, () => 0.999]) {
     const chosen = await generateFromSelection({
       config,
@@ -80,7 +51,7 @@ test('ordered pool always calls its first healthy entry', async () => {
   for (const random of [() => 0, () => 0.999]) {
     const calls = [];
     const result = await generateFromSelection({
-      config: { pool: ['vendor/fast', 'unique'], poolOrdered: true },
+      config: { pool: ['openrouter/vendor/fast', 'openai/unique-model'], poolOrdered: true },
       records,
       prompt: 'hello',
       env: { OPENROUTER_API_KEY: 'or-key', OPENAI_API_KEY: 'oa-key' },
@@ -103,7 +74,7 @@ for (const failure of [
     const records = await fixtureRecords();
     const calls = [];
     const result = await generateFromSelection({
-      config: { pool: ['vendor/fast', 'unique'], poolOrdered: true },
+      config: { pool: ['openrouter/vendor/fast', 'openai/unique-model'], poolOrdered: true },
       records,
       prompt: 'hello',
       env: { OPENROUTER_API_KEY: 'or-key', OPENAI_API_KEY: 'oa-key' },
@@ -121,12 +92,12 @@ for (const failure of [
 test('keyless pool entries are skipped before generation', async () => {
   const records = await fixtureRecords();
   const plan = createExecutionPlan({
-    config: { pool: ['vendor/fast', 'unique'] },
+    config: { pool: ['openrouter/vendor/fast', 'openai/unique-model'] },
     records,
     env: { OPENROUTER_API_KEY: 'or-key' },
   });
-  assert.deepEqual(plan.candidates.map(({ selector }) => selector), ['vendor/fast']);
-  assert.deepEqual(plan.skipped.map(({ selector }) => selector), ['unique']);
+  assert.deepEqual(plan.candidates.map(({ selector }) => selector), ['openrouter/vendor/fast']);
+  assert.deepEqual(plan.skipped.map(({ selector }) => selector), ['openai/unique-model']);
 });
 
 test('ollama is planned without a host or API key', async () => {
@@ -144,7 +115,7 @@ test('-m bypasses a configured pool entirely', async () => {
   const records = await fixtureRecords();
   const calls = [];
   const result = await generateFromSelection({
-    explicitSelector: 'unique',
+    explicitSelector: 'openai/unique-model',
     config: { pool: ['missing-selector'] },
     records,
     prompt: 'hello',
@@ -162,7 +133,7 @@ test('HTTP 429 advances to the next randomized candidate', async () => {
   const records = await fixtureRecords();
   const calls = [];
   const result = await generateFromSelection({
-    config: { pool: ['vendor/fast', 'unique'] },
+    config: { pool: ['openrouter/vendor/fast', 'openai/unique-model'] },
     records,
     prompt: 'hello',
     env: { OPENROUTER_API_KEY: 'or-key', OPENAI_API_KEY: 'oa-key' },
@@ -182,7 +153,7 @@ test('HTTP 401 fails after exactly one provider call with empty stdout', async (
   const calls = [];
   const io = memoryIo();
   const exitCode = await main(['run', 'hello'], io, {
-    loadConfig: async () => ({ pool: ['vendor/fast', 'unique'] }),
+    loadConfig: async () => ({ pool: ['openrouter/vendor/fast', 'openai/unique-model'] }),
     loadCatalog: async () => records,
     env: { OPENROUTER_API_KEY: 'or-key', OPENAI_API_KEY: 'oa-key' },
     random: () => 0.999,
@@ -202,7 +173,7 @@ test('ECONNREFUSED advances to the next pool candidate and exits 0', async () =>
   const calls = [];
   const io = memoryIo();
   const exitCode = await main(['run', 'hello'], io, {
-    loadConfig: async () => ({ pool: ['ollama/qwen2.5:14b', 'vendor/fast'] }),
+    loadConfig: async () => ({ pool: ['ollama/qwen2.5:14b', 'openrouter/vendor/fast'] }),
     loadCatalog: async () => records,
     env: { OPENROUTER_API_KEY: 'or-key' },
     random: () => 0.999,
@@ -226,7 +197,7 @@ test('AbortSignal timeout on the primary advances to the second candidate', asyn
   const io = memoryIo();
   const exitCode = await main(['run', 'hello'], io, {
     loadConfig: async () => ({
-      pool: ['ollama/qwen2.5:14b', 'vendor/fast'],
+      pool: ['ollama/qwen2.5:14b', 'openrouter/vendor/fast'],
       poolOrdered: true,
     }),
     loadCatalog: async () => records,
@@ -243,32 +214,31 @@ test('AbortSignal timeout on the primary advances to the second candidate', asyn
   assert.equal(io.output().stderr, '');
 });
 
-test('pool skips unresolvable, ambiguous, and unroutable entries', async () => {
+test('pool skips unresolvable and bare entries', async () => {
   const records = await fixtureRecords();
   const plan = createExecutionPlan({
-    config: { pool: ['missing-selector', 'shared', 'unsupported-model', 'vendor/fast'] },
+    config: { pool: ['missing-selector', 'shared', 'openrouter/vendor/fast'] },
     records,
     env: { OPENROUTER_API_KEY: 'or-key' },
   });
-  assert.deepEqual(plan.candidates.map(({ selector }) => selector), ['vendor/fast']);
-  assert.equal(plan.skipped.length, 3);
+  assert.deepEqual(plan.candidates.map(({ selector }) => selector), ['openrouter/vendor/fast']);
+  assert.equal(plan.skipped.length, 2);
   assert.match(plan.skipped[0].reason, /No model matches/);
-  assert.match(plan.skipped[1].reason, /ambiguous/);
-  assert.match(plan.skipped[2].reason, /Unsupported litellm provider/);
+  assert.match(plan.skipped[1].reason, /full provider\/model id/);
 });
 
 test('successful config pool warns once about skipped entries', async () => {
   const records = await fixtureRecords();
   const io = memoryIo();
   const exitCode = await main(['run', 'hello'], io, {
-    loadConfig: async () => ({ pool: ['missing-selector', 'vendor/fast'] }),
+    loadConfig: async () => ({ pool: ['missing-selector', 'openrouter/vendor/fast'] }),
     loadCatalog: async () => records,
     env: { OPENROUTER_API_KEY: 'key' },
     generate: async () => 'ok',
   });
   assert.equal(exitCode, 0);
   assert.equal(io.output().stdout, 'ok');
-  assert.match(io.output().stderr, /^warning: config pool skipped: missing-selector \(No model matches selector/);
+  assert.match(io.output().stderr, /^warning: config pool skipped: missing-selector \(No model matches/);
   assert.equal(io.output().stderr.trim().split('\n').length, 1);
 });
 
@@ -278,7 +248,7 @@ test('ordered pool skips an unresolvable primary, warns, and calls the second en
   const calls = [];
   const exitCode = await main(['run', 'hello'], io, {
     loadConfig: async () => ({
-      pool: ['missing-selector', 'vendor/fast'],
+      pool: ['missing-selector', 'openrouter/vendor/fast'],
       poolOrdered: true,
     }),
     loadCatalog: async () => records,
@@ -323,7 +293,7 @@ test('injected environment reaches the generation call', async () => {
   const records = await fixtureRecords();
   const env = { OPENROUTER_API_KEY: 'injected-key' };
   await generateFromSelection({
-    explicitSelector: 'vendor/fast',
+    explicitSelector: 'openrouter/vendor/fast',
     config: {},
     records,
     prompt: 'hello',
@@ -351,7 +321,7 @@ test('full keyless pool exhaustion exits 1 and leaves stdout empty', async () =>
   const records = await fixtureRecords();
   const io = memoryIo();
   const exitCode = await main(['run', 'hello'], io, {
-    loadConfig: async () => ({ pool: ['vendor/fast', 'unique'] }),
+    loadConfig: async () => ({ pool: ['openrouter/vendor/fast', 'openai/unique-model'] }),
     loadCatalog: async () => records,
     env: {},
     generate: async () => assert.fail('keyless model must not be called'),
@@ -359,14 +329,14 @@ test('full keyless pool exhaustion exits 1 and leaves stdout empty', async () =>
   assert.equal(exitCode, 1);
   assert.equal(io.output().stdout, '');
   assert.match(io.output().stderr, /Provider pool exhausted; tried: none/);
-  assert.match(io.output().stderr, /vendor\/fast \(no credential\).*unique \(no credential\)/);
+  assert.match(io.output().stderr, /vendor\/fast \(no credential\).*unique-model \(no credential\)/);
 });
 
 test('classify uses the pool and preserves its one-line JSON contract', async () => {
   const records = await fixtureRecords();
   const io = memoryIo('Current task is done, with more tasks queued.');
   const exitCode = await main(['classify'], io, {
-    loadConfig: async () => ({ pool: ['vendor/fast'] }),
+    loadConfig: async () => ({ pool: ['openrouter/vendor/fast'] }),
     loadCatalog: async () => records,
     env: { OPENROUTER_API_KEY: 'or-key' },
     generate: async () => '{"label":"task-done","reason":"More tasks remain","confidence":0.9}',
@@ -400,6 +370,7 @@ test('built-in pool pins ollama first and deepseek second across 200 shuffles', 
     assert.equal(plan.source, 'built-in-pool');
     assert.equal(plan.candidates[0].selector, 'ollama/qwen2.5:14b');
     assert.equal(plan.candidates[1].selector, 'deepseek/deepseek-flash');
+    assert.deepEqual(plan.skipped, [], 'every built-in entry resolves');
     permutations.add(plan.candidates.slice(2).map(({ selector }) => selector).join(','));
   }
   assert.ok(permutations.size > 1, 'remaining built-in candidates should be shuffled');

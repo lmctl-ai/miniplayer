@@ -360,7 +360,7 @@ async function chatCommand(args, io, runtime) {
   } catch (err) {
     if (!isMockRecord(mock)) throw err;
   }
-  const records = mock ? [] : (await runtime.loadCatalog?.()?.catch?.(() => []) ?? []);
+  const records = mock ? [] : await runtime.loadCatalog();
   let systemPrompt;
   if (options.system) {
     systemPrompt = options.system;
@@ -648,23 +648,17 @@ async function providersCommand(args, io, runtime) {
     if (arg === '--json') json = true;
     else throw new MiniplayerError(`Unknown option for providers: ${arg}`);
   }
-  // Without a catalog (offline, no cache) the built-in table still answers.
-  let records = [];
-  try {
-    records = await runtime.loadCatalog();
-  } catch (error) {
-    runtime.warn(`catalog unavailable (${error.message}); showing built-in providers only`);
-  }
+  const records = await runtime.loadCatalog();
   const providers = [...knownProviderRoutes(records).values()]
     .map((route) => ({ ...route, key_set: keyState(route.key_env, runtime.env) }))
     .sort(byText('provider'));
   if (json) {
-    io.stdout.write(`${JSON.stringify(providers.map(({ provider, sdk, base_url, key_env, key_set, source }) => (
-      { provider, sdk, base_url, key_env, key_set, source })))}\n`);
+    io.stdout.write(`${JSON.stringify(providers.map(({ provider, sdk, base_url, key_env, key_set }) => (
+      { provider, sdk, base_url, key_env, key_set })))}\n`);
     return 0;
   }
-  const lines = ['provider\tsdk\tbase_url\tkey_env\tkey_set\tsource', ...providers.map((p) =>
-    [p.provider, p.sdk, p.base_url ?? '-', p.key_env ?? '-', p.key_set, p.source].join('\t'))];
+  const lines = ['provider\tsdk\tbase_url\tkey_env\tkey_set', ...providers.map((p) =>
+    [p.provider, p.sdk, p.base_url ?? '-', p.key_env ?? '-', p.key_set].join('\t'))];
   io.stdout.write(`${lines.join('\n')}\n`);
   return 0;
 }

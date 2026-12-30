@@ -9,15 +9,9 @@ import { resolveRequestTimeoutMs } from './config.js';
 import { generateMock, isMockRecord } from './mock.js';
 import { createExternalTools } from './external-tools.js';
 
-const OPENROUTER_BASE_URL = 'https://openrouter.ai/api/v1';
-const DEFAULT_OLLAMA_HOST = 'http://localhost:11434';
-const PASSTHROUGH_MODEL_ID = /^[A-Za-z0-9._:-]+$/;
-
 function usageConvention(record) {
-  if (record?.source === 'openrouter') return 'input-includes-cache';
-  if (record?.source === 'litellm' && record?.provider === 'anthropic') return 'input-excludes-cache';
-  if (record?.source === 'litellm') return 'input-includes-cache';
-  return 'unknown';
+  if (!record?.miniplayer) return 'unknown';
+  return record.miniplayer.sdk === 'anthropic' ? 'input-excludes-cache' : 'input-includes-cache';
 }
 
 // Direct APIs that bill no separate cache-write bucket (caching is automatic and writes are free).
@@ -25,77 +19,19 @@ const NO_CACHE_WRITE_PROVIDERS = new Set(['openai', 'deepseek']);
 function cacheWriteTokens(record, providerMetadata) {
   const native = providerMetadata?.anthropic?.cacheCreationInputTokens;
   if (Number.isFinite(native)) return { cacheWriteInputTokens: native };
-  return record?.source === 'litellm' && NO_CACHE_WRITE_PROVIDERS.has(record.provider) ? { cacheWriteInputTokens: 0 } : {};
+  return NO_CACHE_WRITE_PROVIDERS.has(record?.miniplayer?.provider) ? { cacheWriteInputTokens: 0 } : {};
 }
-
-const LITELLM_PROVIDERS = {
-  openai: {
-    envKey: 'OPENAI_API_KEY',
-    configFallback: 'openai',
-    kind: 'native',
-    create: createOpenAI,
-    passthrough: true,
-  },
-  chatgpt: {
-    envKey: 'OPENAI_API_KEY',
-    configFallback: 'openai',
-    kind: 'native',
-    create: createOpenAI,
-  },
-  anthropic: {
-    envKey: 'ANTHROPIC_API_KEY',
-    configFallback: 'anthropic',
-    kind: 'native',
-    create: createAnthropic,
-    passthrough: true,
-  },
-  gemini: {
-    envKey: 'GOOGLE_GENERATIVE_AI_API_KEY',
-    configFallback: 'gemini',
-    kind: 'native',
-    create: createGoogleGenerativeAI,
-    passthrough: true,
-  },
-  google: {
-    envKey: 'GOOGLE_GENERATIVE_AI_API_KEY',
-    configFallback: 'gemini',
-    kind: 'native',
-    create: createGoogleGenerativeAI,
-  },
-  moonshot: {
-    envKey: 'MOONSHOT_API_KEY',
-    configFallback: 'moonshot',
-    kind: 'openai-compatible',
-    baseURL: 'https://api.moonshot.ai/v1',
-    passthrough: true,
-  },
-  deepseek: {
-    envKey: 'DEEPSEEK_API_KEY',
-    configFallback: 'deepseek',
-    kind: 'openai-compatible',
-    baseURL: 'https://api.deepseek.com',
-    passthrough: true,
-  },
-  ollama: {
-    configFallback: 'ollama',
-    kind: 'openai-compatible',
-    baseURL: (env) => `${(env.OLLAMA_HOST || DEFAULT_OLLAMA_HOST).replace(/\/+$/, '')}/v1`,
-    passthrough: true,
-    requiresApiKey: false,
-  },
-};
 
 // ---- catalog routes (lmprice's `miniplayer` column) --------------------------------------------
 // A record carrying `miniplayer: {id, provider, model, sdk, base_url, key_env}` is routed from that
-// field alone: no provider knowledge is hardcoded on this path. LITELLM_PROVIDERS above stays the
-// fallback for records without the column (older cached catalogs, offline fixtures).
+// field alone: no provider knowledge is hardcoded here, and a record without the field has no route.
 
 const SDK_FACTORIES = {
   anthropic: createAnthropic,
   openai: createOpenAI,
   google: createGoogleGenerativeAI,
 };
-const PASSTHROUGH_ROUTED_MODEL = /^\S+$/;
+const isModelPath = (model) => model.split('/').every((part) => /^\S+$/.test(part) && part !== '.' && part !== '..');
 
 // ---- llmproxy: one app key in front of several providers ----------------------------------------
 // `llmproxy/<provider>/<model>` sends `<provider>/<model>` through a proxy that serves each
@@ -118,7 +54,7 @@ export function createProxyRecord(selector, records = []) {
   const separator = direct.indexOf('/');
   const upstream = direct.slice(0, Math.max(separator, 0));
   const model = direct.slice(separator + 1);
-  if (!Object.hasOwn(PROXY_ROUTES, upstream) || !PASSTHROUGH_ROUTED_MODEL.test(model)) {
+  if (!Object.hasOwn(PROXY_ROUTES, upstream) || !isModelPath(model)) {
     throw new MiniplayerError(
       `Invalid proxy model "${selector}": use ${PROXY_PROVIDER}/<provider>/<model> with one of ${Object.keys(PROXY_ROUTES).join(', ')}`,
     );
@@ -185,42 +121,15 @@ function catalogRoute(record, config, env) {
   };
 }
 
-function fallbackSdk(mapping) {
-  if (mapping.kind === 'openai-compatible') return 'openai-compatible';
-  if (mapping.create === createAnthropic) return 'anthropic';
-  if (mapping.create === createGoogleGenerativeAI) return 'google';
-  return 'openai';
-}
-
-/**
- * One route per provider: from the catalog's `miniplayer` routes, plus the built-in fallback table
- * (passthrough providers and openrouter) for providers the catalog does not route.
- */
+/** One route per provider, from the catalog's `miniplayer` routes. */
 export function knownProviderRoutes(records = []) {
   const routes = new Map();
   for (const record of records) {
     const route = record?.miniplayer;
     if (!route?.provider || routes.has(route.provider)) continue;
     routes.set(route.provider, {
-      provider: route.provider,
-      sdk: route.sdk,
-      base_url: route.base_url ?? null,
-      key_env: route.key_env ?? null,
-      source: 'catalog',
+      provider: route.provider, sdk: route.sdk, base_url: route.base_url ?? null, key_env: route.key_env ?? null,
     });
-  }
-  const builtIn = [
-    ['openrouter', { sdk: 'openai-compatible', base_url: OPENROUTER_BASE_URL, key_env: 'OPENROUTER_API_KEY' }],
-    ...Object.entries(LITELLM_PROVIDERS)
-      .filter(([, mapping]) => mapping.passthrough)
-      .map(([name, mapping]) => [name, {
-        sdk: fallbackSdk(mapping),
-        base_url: typeof mapping.baseURL === 'function' ? mapping.baseURL({}) : mapping.baseURL ?? null,
-        key_env: mapping.envKey ?? null,
-      }]),
-  ];
-  for (const [name, route] of builtIn) {
-    if (!routes.has(name)) routes.set(name, { provider: name, ...route, source: 'built-in' });
   }
   return routes;
 }
@@ -232,7 +141,7 @@ export function createRoutedPassthroughRecord(selector, records = []) {
   const provider = selector.slice(0, separator);
   const model = selector.slice(separator + 1);
   const route = knownProviderRoutes(records).get(provider);
-  if (!route || route.source !== 'catalog' || !PASSTHROUGH_ROUTED_MODEL.test(model)) return null;
+  if (!route || !isModelPath(model)) return null;
   return {
     record_id: `direct:${selector}`,
     source: provider === 'openrouter' ? 'openrouter' : 'litellm',
@@ -253,79 +162,20 @@ export function createRoutedPassthroughRecord(selector, records = []) {
   };
 }
 
-export function createPassthroughRecord(selector) {
-  const separator = selector.indexOf('/');
-  if (separator <= 0 || separator === selector.length - 1) return null;
-
-  const provider = selector.slice(0, separator);
-  const modelId = selector.slice(separator + 1);
-  if (!LITELLM_PROVIDERS[provider]?.passthrough || !PASSTHROUGH_MODEL_ID.test(modelId)) return null;
-
-  return {
-    record_id: `direct:${selector}`,
-    source: 'litellm',
-    provider,
-    mode: 'chat',
-    gateway_id: null,
-    vendor_model_id: modelId,
-    source_model_id: selector,
-    canonical_slug: null,
-  };
-}
-
-function providerConfig(config, name, fallback = name) {
-  return config.provider?.[name] ?? config.provider?.[fallback] ?? {};
-}
-
-function litellmVendorModelId(record) {
-  const routingPrefix = `${record.provider}/`;
-  return record.vendor_model_id.startsWith(routingPrefix)
-    ? record.vendor_model_id.slice(routingPrefix.length)
-    : record.vendor_model_id;
+function providerConfig(config, name) {
+  return config.provider?.[name] ?? {};
 }
 
 export function resolveProviderRoute(record, config = {}, env = process.env) {
-  if (record.miniplayer?.provider === PROXY_PROVIDER) return proxyRoute(record.miniplayer, config, env);
-  if (record.miniplayer) return catalogRoute(record, config, env);
-
-  if (record.source === 'openrouter') {
-    const settings = providerConfig(config, 'openrouter');
-    if (!record.gateway_id) {
-      throw new MiniplayerError(`Catalog record "${record.record_id}" has no gateway_id`);
-    }
-    return {
-      kind: 'openai-compatible',
-      name: 'openrouter',
-      baseURL: settings.baseURL || OPENROUTER_BASE_URL,
-      apiKey: env.OPENROUTER_API_KEY || settings.apiKey,
-      envKey: 'OPENROUTER_API_KEY',
-      modelId: record.gateway_id,
-    };
-  }
-
-  if (record.source === 'litellm') {
-    const mapping = LITELLM_PROVIDERS[record.provider];
-    if (!mapping) {
-      throw new MiniplayerError(`Unsupported litellm provider "${record.provider}" for model "${record.record_id}"`);
-    }
-    if (!record.vendor_model_id) {
-      throw new MiniplayerError(`Catalog record "${record.record_id}" has no vendor_model_id`);
-    }
-    const settings = providerConfig(config, record.provider, mapping.configFallback);
-    return {
-      ...mapping,
-      name: record.provider,
-      baseURL: settings.baseURL || (typeof mapping.baseURL === 'function' ? mapping.baseURL(env) : mapping.baseURL),
-      apiKey: mapping.requiresApiKey === false ? 'ollama' : env[mapping.envKey] || settings.apiKey,
-      modelId: litellmVendorModelId(record),
-    };
-  }
-
-  throw new MiniplayerError(`Unsupported catalog source "${record.source}" for model "${record.record_id}"`);
+  if (!record.miniplayer) throw new MiniplayerError(`Catalog record "${record.record_id}" has no miniplayer route`);
+  return record.miniplayer.provider === PROXY_PROVIDER
+    ? proxyRoute(record.miniplayer, config, env)
+    : catalogRoute(record, config, env);
 }
 
 export function hasProviderCredential(record, config = {}, env = process.env) {
-  return Boolean(resolveProviderRoute(record, config, env).apiKey);
+  const route = resolveProviderRoute(record, config, env);
+  return route.requiresApiKey === false || Boolean(route.apiKey);
 }
 
 export function createModel(record, config = {}, env = process.env) {

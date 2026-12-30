@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { buildInitialSystemPrompt } from '../src/prompt-builder.js';
 import { loadConfig } from '../src/config.js';
+import { routed } from './helpers.js';
 import { AcpAgent } from '../src/acp.js';
 import { SessionStore } from '../src/session-store.js';
 
@@ -55,7 +56,7 @@ test('ACP agent respects system override and contextFiles: false', async () => {
   try {
     writeFileSync(join(dir, 'AGENTS.md'), 'ACP agents content');
     const store = new SessionStore(dir);
-    const runtime = { env: { MINIPLAYER_HOME: dir }, loadConfig: async () => ({ contextFiles: false }), loadCatalog: async () => [] };
+    const runtime = { env: { MINIPLAYER_HOME: dir }, loadConfig: async () => ({ contextFiles: false }), loadCatalog: async () => [routed('ollama/test')] };
 
     // 1. contextFiles: false from config
     const agent1 = new AcpAgent({ store, runtime, model: 'ollama/test', send: () => {} });
@@ -90,7 +91,7 @@ test('chat command respects --system and --no-context-files flags', async () => 
     const stdout1 = new PassThrough();
     const stderr1 = new PassThrough();
     const deps1 = {
-      loadCatalog: async () => [{ record_id: 'test', provider: 'ollama', vendor_model_id: 'test', source: 'litellm' }],
+      loadCatalog: async () => [routed('ollama/test')],
       loadConfig: async () => ({}),
       generate: async (opts) => {
         capturedSystem1 = opts.system;
@@ -106,7 +107,7 @@ test('chat command respects --system and --no-context-files flags', async () => 
     const stdout2 = new PassThrough();
     const stderr2 = new PassThrough();
     const deps2 = {
-      loadCatalog: async () => [{ record_id: 'test', provider: 'ollama', vendor_model_id: 'test', source: 'litellm' }],
+      loadCatalog: async () => [routed('ollama/test')],
       loadConfig: async () => ({}),
       generate: async (opts) => {
         capturedSystem2 = opts.system;

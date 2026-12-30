@@ -1,3 +1,5 @@
 {
-  "pool": ["vendor/fast"]
+  "pool": [
+    "openrouter/vendor/fast"
+  ]
 }

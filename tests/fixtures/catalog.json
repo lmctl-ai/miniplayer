@@ -10,8 +10,21 @@
       "gateway_id": "vendor/fast",
       "vendor_model_id": "fast",
       "canonical_slug": "vendor-fast",
-      "context_window": { "total_tokens": 64000 },
-      "pricing": { "input_per_1m_tokens": 0.2, "output_per_1m_tokens": 0.8 }
+      "context_window": {
+        "total_tokens": 64000
+      },
+      "pricing": {
+        "input_per_1m_tokens": 0.2,
+        "output_per_1m_tokens": 0.8
+      },
+      "miniplayer": {
+        "id": "openrouter/vendor/fast",
+        "provider": "openrouter",
+        "model": "vendor/fast",
+        "sdk": "openai-compatible",
+        "base_url": "https://openrouter.ai/api/v1",
+        "key_env": "OPENROUTER_API_KEY"
+      }
     },
     {
       "record_id": "litellm:unique-model",
@@ -22,8 +35,21 @@
       "gateway_id": null,
       "vendor_model_id": "unique-model",
       "canonical_slug": "unique",
-      "context_window": { "total_tokens": 128000 },
-      "pricing": { "input_per_1m_tokens": 2, "output_per_1m_tokens": 8 }
+      "context_window": {
+        "total_tokens": 128000
+      },
+      "pricing": {
+        "input_per_1m_tokens": 2,
+        "output_per_1m_tokens": 8
+      },
+      "miniplayer": {
+        "id": "openai/unique-model",
+        "provider": "openai",
+        "model": "unique-model",
+        "sdk": "openai",
+        "base_url": null,
+        "key_env": "OPENAI_API_KEY"
+      }
     },
     {
       "record_id": "litellm:shared-a",
@@ -34,8 +60,21 @@
       "gateway_id": null,
       "vendor_model_id": "shared-a",
       "canonical_slug": null,
-      "context_window": { "total_tokens": 32000 },
-      "pricing": { "input_per_1m_tokens": 0.5, "output_per_1m_tokens": 1 }
+      "context_window": {
+        "total_tokens": 32000
+      },
+      "pricing": {
+        "input_per_1m_tokens": 0.5,
+        "output_per_1m_tokens": 1
+      },
+      "miniplayer": {
+        "id": "anthropic/shared-a",
+        "provider": "anthropic",
+        "model": "shared-a",
+        "sdk": "anthropic",
+        "base_url": null,
+        "key_env": "ANTHROPIC_API_KEY"
+      }
     },
     {
       "record_id": "litellm:shared-b",
@@ -46,8 +85,21 @@
       "gateway_id": null,
       "vendor_model_id": "shared-b",
       "canonical_slug": null,
-      "context_window": { "total_tokens": 16000 },
-      "pricing": { "input_per_1m_tokens": null, "output_per_1m_tokens": null }
+      "context_window": {
+        "total_tokens": 16000
+      },
+      "pricing": {
+        "input_per_1m_tokens": null,
+        "output_per_1m_tokens": null
+      },
+      "miniplayer": {
+        "id": "anthropic/shared-b",
+        "provider": "anthropic",
+        "model": "shared-b",
+        "sdk": "anthropic",
+        "base_url": null,
+        "key_env": "ANTHROPIC_API_KEY"
+      }
     },
     {
       "record_id": "litellm:unsupported",
@@ -58,8 +110,56 @@
       "gateway_id": null,
       "vendor_model_id": "unsupported-model",
       "canonical_slug": null,
-      "context_window": { "total_tokens": 8000 },
-      "pricing": { "input_per_1m_tokens": null, "output_per_1m_tokens": null }
+      "context_window": {
+        "total_tokens": 8000
+      },
+      "pricing": {
+        "input_per_1m_tokens": null,
+        "output_per_1m_tokens": null
+      },
+      "miniplayer": null
+    },
+    {
+      "record_id": "litellm:ollama/qwen2.5",
+      "source": "litellm",
+      "source_model_id": "ollama/qwen2.5",
+      "provider": "ollama",
+      "mode": "chat",
+      "gateway_id": null,
+      "vendor_model_id": "ollama/qwen2.5",
+      "canonical_slug": null,
+      "context_window": {
+        "total_tokens": 32000
+      },
+      "miniplayer": {
+        "id": "ollama/qwen2.5",
+        "provider": "ollama",
+        "model": "qwen2.5",
+        "sdk": "openai-compatible",
+        "base_url": "http://localhost:11434/v1",
+        "key_env": null
+      }
+    },
+    {
+      "record_id": "litellm:deepseek/deepseek-chat",
+      "source": "litellm",
+      "source_model_id": "deepseek/deepseek-chat",
+      "provider": "deepseek",
+      "mode": "chat",
+      "gateway_id": null,
+      "vendor_model_id": "deepseek/deepseek-chat",
+      "canonical_slug": null,
+      "context_window": {
+        "total_tokens": 32000
+      },
+      "miniplayer": {
+        "id": "deepseek/deepseek-chat",
+        "provider": "deepseek",
+        "model": "deepseek-chat",
+        "sdk": "openai-compatible",
+        "base_url": "https://api.deepseek.com",
+        "key_env": "DEEPSEEK_API_KEY"
+      }
     }
   ]
 }

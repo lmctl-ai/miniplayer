@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { Readable } from 'node:stream';
 import test from 'node:test';
+import { routed } from './helpers.js';
 import { main } from '../src/index.js';
 import { formatToolTrace, WRAP_UP_PROMPT } from '../src/cli.js';
 
@@ -68,7 +69,7 @@ test('REPL config wrapUp: false disables wrap-up on exit', async () => {
 test('REPL wrap-up failure prints 1 line to stderr and never blocks exit', async () => {
   const io = scriptedIo(['test message', '/exit'], { isTTY: true });
   const exitCode = await main(['chat', '-m', 'ollama/test'], io, {
-    loadCatalog: async () => [{ record_id: 'direct:ollama/test', source: 'litellm', provider: 'ollama', vendor_model_id: 'test' }],
+    loadCatalog: async () => [routed('ollama/test')],
     loadConfig: async () => ({}),
     generate: async ({ prompt }) => {
       if (prompt === WRAP_UP_PROMPT) {
@@ -99,7 +100,7 @@ test('non-TTY stdin with no args behaves as run reading stdin', async () => {
   const io = scriptedIo(['piped stdin input'], { isTTY: false });
   const exitCode = await main([], io, {
     generate: async ({ prompt }) => `processed:${prompt}`,
-    loadCatalog: async () => [],
+    loadCatalog: async () => [routed('ollama/test')],
     loadConfig: async () => ({}),
   });
 

@@ -3,6 +3,7 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { generateFromSelection } from '../src/pool.js';
 import { execute } from '../src/cli.js';
+import { routed } from './helpers.js';
 import { PassThrough } from 'node:stream';
 
 const faketool = fileURLToPath(new URL('./fixtures/faketool.js', import.meta.url));
@@ -11,23 +12,8 @@ test('prints warning when tools are configured on a model without tool-calling s
   const warnings = [];
   const warn = (msg) => warnings.push(msg);
 
-  const noToolModel = {
-    record_id: 'test:no-tools',
-    source: 'litellm',
-    source_model_id: 'ollama/no-tools',
-    provider: 'ollama',
-    vendor_model_id: 'no-tools',
-    capabilities: { supports_function_calling: false },
-  };
-
-  const toolSupportedModel = {
-    record_id: 'test:with-tools',
-    source: 'litellm',
-    source_model_id: 'ollama/with-tools',
-    provider: 'ollama',
-    vendor_model_id: 'with-tools',
-    capabilities: { supports_function_calling: true },
-  };
+  const noToolModel = routed('ollama/no-tools', { capabilities: { supports_function_calling: false } });
+  const toolSupportedModel = routed('ollama/with-tools', { capabilities: { supports_function_calling: true } });
 
   const records = [noToolModel, toolSupportedModel];
   const configWithTools = {

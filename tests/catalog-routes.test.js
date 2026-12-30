@@ -1,6 +1,5 @@
 // Catalog routes: lmprice's `miniplayer` column ({id, provider, model, sdk, base_url, key_env})
-// drives selector resolution and provider routing with zero config; records without it keep the
-// built-in fallback table.
+// drives selector resolution and provider routing with zero config; records without it have no route.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
@@ -15,7 +14,6 @@ import { createAnthropic } from '@ai-sdk/anthropic';
 import { createGoogleGenerativeAI } from '@ai-sdk/google';
 import { createOpenAI } from '@ai-sdk/openai';
 
-import { findSelectorMatches } from '../src/catalog.js';
 import { createModel, knownProviderRoutes, resolveProviderRoute } from '../src/providers.js';
 import { resolveCallableModel } from '../src/selector.js';
 
@@ -27,16 +25,12 @@ const byId = (recordId) => records.find((r) => r.record_id === recordId);
 
 // ---- selector resolution -----------------------------------------------------------------------
 
-test('a selector matches miniplayer.id before the other id fields', () => {
+test('a selector matches miniplayer.id only', () => {
   // openai/gpt-6 is also the OpenRouter record's gateway_id; the routed id wins.
-  assert.deepEqual(findSelectorMatches(records, 'openai/gpt-6').map((r) => r.record_id), ['litellm:gpt-6']);
   const { record, passthrough } = resolveCallableModel(records, 'openai/gpt-6');
   assert.equal(record.record_id, 'litellm:gpt-6');
   assert.equal(passthrough, false);
-  // Existing fields still resolve when no routed id matches.
-  assert.equal(resolveCallableModel(records, 'gpt-6').record.record_id, 'litellm:gpt-6');
-  assert.equal(resolveCallableModel(records, 'deepseek/deepseek-chat').record.record_id, 'litellm:deepseek/deepseek-chat');
-  // Aliases resolve to routed ids too.
+  assert.throws(() => resolveCallableModel(records, 'gpt-6'), /Did you mean: openai\/gpt-6\?/);
   assert.equal(resolveCallableModel(records, 'opus', { opus: 'anthropic/claude-opus-5-5' }).record.record_id, 'litellm:claude-opus-5-5');
 });
 
@@ -63,15 +57,13 @@ test('an unknown provider is a clear error listing the known providers', () => {
   assert.throws(
     () => resolveCallableModel(records, 'nosuchprovider/model-x'),
     (error) => {
-      assert.match(error.message, /^No model matches selector "nosuchprovider\/model-x": unknown provider "nosuchprovider" \(known providers: /);
-      for (const name of ['anthropic', 'gemini', 'ollama', 'openai', 'together_ai', 'deepseek', 'openrouter']) {
+      assert.match(error.message, /^No model matches "nosuchprovider\/model-x": unknown provider "nosuchprovider" \(known providers: /);
+      for (const name of ['anthropic', 'gemini', 'ollama', 'openai', 'together_ai']) {
         assert.ok(error.message.includes(name), `${name} listed: ${error.message}`);
       }
       return true;
     },
   );
-  // A selector without a provider keeps the old message.
-  assert.throws(() => resolveCallableModel(records, 'no-such-model'), /No model matches selector "no-such-model"/);
 });
 
 // ---- routes ------------------------------------------------------------------------------------
@@ -137,25 +129,15 @@ test('an unknown sdk in a record is refused clearly', () => {
   assert.throws(() => resolveProviderRoute(record, {}, { OPENAI_API_KEY: 'k' }), /Unsupported sdk "grpc" for model "openai\/gpt-6"/);
 });
 
-test('records without the column keep the fallback table route', () => {
-  const record = byId('litellm:deepseek/deepseek-chat');
-  const route = resolveProviderRoute(record, { provider: { deepseek: { apiKey: 'config-key' } } }, {});
-  assert.equal(route.kind, 'openai-compatible');
-  assert.equal(route.baseURL, 'https://api.deepseek.com');
-  assert.equal(route.apiKey, 'config-key');
-  assert.equal(route.modelId, 'deepseek-chat');
-  assert.equal(route.envKey, 'DEEPSEEK_API_KEY');
-  assert.equal(route.configFallback, 'deepseek');
+test('a record without a route cannot be called', () => {
+  assert.throws(() => resolveProviderRoute(byId('litellm:deepseek/deepseek-chat'), {}, {}), /has no miniplayer route/);
 });
 
-test('knownProviderRoutes: one route per provider from the catalog, the fallback table otherwise', () => {
+test('knownProviderRoutes lists one route per provider from the catalog', () => {
   const routes = knownProviderRoutes(records);
-  assert.deepEqual(routes.get('together_ai'), { provider: 'together_ai', sdk: 'openai-compatible', base_url: 'https://api.together.ai/v1', key_env: 'TOGETHER_API_KEY', source: 'catalog' });
-  assert.equal(routes.get('deepseek').source, 'built-in');
-  assert.equal(routes.get('openrouter').key_env, 'OPENROUTER_API_KEY');
-  const empty = knownProviderRoutes([]);
-  assert.equal(empty.get('anthropic').sdk, 'anthropic');
-  assert.equal(empty.get('ollama').key_env, null);
+  assert.deepEqual(routes.get('together_ai'), { provider: 'together_ai', sdk: 'openai-compatible', base_url: 'https://api.together.ai/v1', key_env: 'TOGETHER_API_KEY' });
+  assert.equal(routes.has('deepseek'), false);
+  assert.equal(knownProviderRoutes([]).size, 0);
 });
 
 // ---- through the CLI, against a local OpenAI-compatible endpoint --------------------------------
@@ -274,14 +256,13 @@ test('providers lists each provider\'s route and whether its key is set', async 
   const result = await runCli(['providers'], env);
   assert.equal(result.code, 0, result.stderr);
   const lines = result.stdout.trimEnd().split('\n');
-  assert.equal(lines[0], 'provider\tsdk\tbase_url\tkey_env\tkey_set\tsource');
-  assert.ok(lines.includes('openai\topenai\t-\tOPENAI_API_KEY\tyes\tcatalog'), result.stdout);
-  assert.ok(lines.includes('ollama\topenai-compatible\thttp://localhost:11434/v1\t-\tkeyless\tcatalog'), result.stdout);
-  assert.ok(lines.includes('deepseek\topenai-compatible\thttps://api.deepseek.com\tDEEPSEEK_API_KEY\tno\tbuilt-in'), result.stdout);
+  assert.equal(lines[0], 'provider\tsdk\tbase_url\tkey_env\tkey_set');
+  assert.ok(lines.includes('openai\topenai\t-\tOPENAI_API_KEY\tyes'), result.stdout);
+  assert.ok(lines.includes('ollama\topenai-compatible\thttp://localhost:11434/v1\t-\tkeyless'), result.stdout);
   assert.ok(!result.stdout.includes('sk-other-secret'));
   const json = JSON.parse((await runCli(['providers', '--json'], env)).stdout);
   assert.deepEqual(json.find((p) => p.provider === 'anthropic'), {
-    provider: 'anthropic', sdk: 'anthropic', base_url: null, key_env: 'ANTHROPIC_API_KEY', key_set: 'no', source: 'catalog',
+    provider: 'anthropic', sdk: 'anthropic', base_url: null, key_env: 'ANTHROPIC_API_KEY', key_set: 'no',
   });
 });
 
@@ -297,7 +278,4 @@ test('an OpenRouter row that lost the id collision does not capture a direct pro
   const { record, passthrough } = resolveCallableModel(catalog, 'deepseek/deepseek-v4.1-flash');
   assert.equal(passthrough, true);
   assert.deepEqual(record.miniplayer, { id: 'deepseek/deepseek-v4.1-flash', provider: 'deepseek', model: 'deepseek-v4.1-flash', ...deepseek });
-  // Catalogs without the column (null/undefined) keep resolving by id fields.
-  const legacy = catalog.map(({ miniplayer, ...rest }) => rest);
-  assert.equal(resolveCallableModel(legacy, 'deepseek/deepseek-v4.1-flash').record.record_id, 'openrouter:deepseek/deepseek-v4.1-flash');
 });
