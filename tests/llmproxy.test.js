@@ -108,3 +108,33 @@ test('a proxied request carries the app key and no provider key', async () => {
     assert.doesNotMatch(seen.headers, /real-/);
   } finally { server.close(); }
 });
+
+test('an Anthropic conversation marks its last message for the prompt cache, a single prompt does not', async () => {
+  const bodies = [];
+  const server = createServer((req, res) => {
+    let body = '';
+    req.on('data', (chunk) => { body += chunk; });
+    req.on('end', () => {
+      bodies.push(JSON.parse(body));
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify({ id: '1', type: 'message', role: 'assistant', model: 'claude-x', content: [{ type: 'text', text: 'pong' }], stop_reason: 'end_turn', stop_sequence: null, usage: { input_tokens: 1, output_tokens: 1 } }));
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const step = (messages, tools) => generateStep({ record: pick('llmproxy/anthropic/claude-x'), system: 'be brief', messages, tools, config: {},
+      env: { ...env, LLMPROXY_URL: `http://127.0.0.1:${server.address().port}` } });
+    const tools = [{ name: 'read', description: 'Read', parameters: { type: 'object', properties: {} } }];
+    const hi = { role: 'user', content: 'hi' };
+    const messages = [hi, { role: 'assistant', content: [{ type: 'tool-call', toolCallId: 'a', toolName: 'read', input: {} }, { type: 'tool-call', toolCallId: 'b', toolName: 'read', input: {} }] },
+      { role: 'tool', content: ['a', 'b'].map((toolCallId) => ({ type: 'tool-result', toolCallId, toolName: 'read', output: { type: 'text', value: toolCallId } })) }];
+    const before = structuredClone(messages);
+    await step([hi]);
+    await step([hi], tools);
+    await step(messages, tools);
+    assert.deepEqual(messages, before);
+    const marks = bodies.map((body) => (JSON.stringify(body).match(/"cache_control":\{"type":"ephemeral"\}/g) ?? []).length);
+    assert.deepEqual(marks, [0, 1, 1]);
+    assert.ok(bodies[2].messages.at(-1).content.at(-1).cache_control, 'the mark is on the last block');
+  } finally { server.close(); }
+});

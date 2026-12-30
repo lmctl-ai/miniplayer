@@ -192,6 +192,17 @@ export function createModel(record, config = {}, env = process.env) {
 }
 
 /**
+ * Anthropic caches a prompt only up to a mark in the request. Marking the last message lets the next step read all before
+ * it from the cache. A single prompt without tools has no next step, and writing the cache costs extra.
+ */
+function markForCache(messages, tools) {
+  if (!messages?.length || (!tools.length && messages.length === 1)) return messages;
+  const last = messages.at(-1);
+  const anthropic = { ...last.providerOptions?.anthropic, cacheControl: { type: 'ephemeral' } };
+  return [...messages.slice(0, -1), { ...last, providerOptions: { ...last.providerOptions, anthropic } }];
+}
+
+/**
  * One model step. Returns the AI SDK result, or a value of the same shape from a mock. `tools` are definitions
  * without a way to run them: the agent loop validates and executes every call itself.
  */
@@ -212,7 +223,7 @@ export async function generateStep({
     controller.signal.throwIfAborted();
     const result = await callGenerateText({
       model: createModel(record, config, env),
-      messages,
+      messages: record.miniplayer.sdk === 'anthropic' ? markForCache(messages, tools) : messages,
       ...(system !== undefined ? { system } : {}),
       ...(tools.length ? { tools: Object.fromEntries(tools.map(({ name, description, parameters }) => [name, tool({ description, inputSchema: jsonSchema(parameters) })])) } : {}),
       // Without stored responses the SDK sends full items and encrypted reasoning, which never expire.
