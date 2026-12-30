@@ -2,8 +2,10 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import test from 'node:test';
 
+import { execute } from '../src/cli.js';
 import { generateStep, hasProviderCredential, resolveProviderRoute } from '../src/providers.js';
 import { resolveCallableModel } from '../src/selector.js';
+import { memoryIo } from './helpers.js';
 
 const listed = {
   record_id: 'litellm:claude-x', source: 'litellm', provider: 'anthropic', mode: 'chat', vendor_model_id: 'claude-x',
@@ -12,6 +14,42 @@ const listed = {
 };
 const pick = (selector) => resolveCallableModel([listed], selector).record;
 const env = { LLMPROXY_URL: 'https://proxy.example/', LLMPROXY_KEY: 'app-key', ANTHROPIC_API_KEY: 'real-a', OPENAI_API_KEY: 'real-o', DEEPSEEK_API_KEY: 'real-d' };
+
+for (const [label, urlSet, keySet] of [
+  ['neither variable', 'no', 'no'],
+  ['only the address', 'yes', 'no'],
+  ['only the key', 'no', 'yes'],
+  ['both variables', 'yes', 'yes'],
+]) {
+  test(`providers reports llmproxy with ${label}`, async () => {
+    const runtime = {
+      loadCatalog: async () => [listed],
+      env: { ANTHROPIC_API_KEY: env.ANTHROPIC_API_KEY, LLMPROXY_URL: urlSet === 'yes' ? env.LLMPROXY_URL : '',
+        LLMPROXY_KEY: keySet === 'yes' ? env.LLMPROXY_KEY : '' },
+    };
+    const showProxy = urlSet === 'yes' || keySet === 'yes';
+    for (const args of [[], ['--json']]) {
+      const io = memoryIo();
+      assert.equal(await execute(['providers', ...args], io, runtime), 0);
+      const { stdout, stderr } = io.output();
+      for (const value of Object.values(env)) assert.ok(!(stdout + stderr).includes(value));
+      if (args.length) {
+        const expected = [{ provider: 'anthropic', sdk: 'anthropic', base_url: null, key_env: 'ANTHROPIC_API_KEY', key_set: 'yes' }];
+        if (showProxy) expected.push({ provider: 'llmproxy', sdk: null, base_url: null,
+          key_env: 'LLMPROXY_KEY', key_set: keySet, url_env: 'LLMPROXY_URL', url_set: urlSet });
+        assert.deepEqual(JSON.parse(stdout), expected);
+      } else {
+        const lines = ['provider\tsdk\tbase_url\tkey_env\tkey_set', 'anthropic\tanthropic\t-\tANTHROPIC_API_KEY\tyes'];
+        if (showProxy) {
+          lines[0] += '\turl_env\turl_set';
+          lines[1] += '\t-\t-';
+          lines.push(`llmproxy\t-\t-\tLLMPROXY_KEY\t${keySet}\tLLMPROXY_URL\t${urlSet}`);
+        }
+        assert.equal(stdout, `${lines.join('\n')}\n`);
+      }
+    }
+  });
+}
 
 test('llmproxy ids use the path of each provider and only the app key', () => {
   for (const [id, baseURL, modelId, kind] of [

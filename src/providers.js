@@ -25,6 +25,8 @@ const isModelPath = (model) => model.split('/').every((part) => /^\S+$/.test(par
 // provider.llmproxy.baseURL) and the key from LLMPROXY_KEY (or provider.llmproxy.apiKey) only:
 // a provider's own key must never be sent to the proxy.
 export const PROXY_PROVIDER = 'llmproxy';
+export const PROXY_URL_ENV = 'LLMPROXY_URL';
+export const PROXY_KEY_ENV = 'LLMPROXY_KEY';
 const PROXY_ROUTES = {
   openai: { path: 'openai/v1', sdk: 'openai' },
   anthropic: { path: 'anthropic/v1', sdk: 'anthropic' },
@@ -57,24 +59,24 @@ export function createProxyRecord(selector, records = []) {
     vendor_model_id: model,
     source_model_id: selector,
     miniplayer: {
-      id: selector, provider: PROXY_PROVIDER, upstream, model, sdk: PROXY_ROUTES[upstream].sdk, base_url: null, key_env: 'LLMPROXY_KEY',
+      id: selector, provider: PROXY_PROVIDER, upstream, model, sdk: PROXY_ROUTES[upstream].sdk, base_url: null, key_env: PROXY_KEY_ENV,
     },
   };
 }
 
 function proxyRoute(route, config, env) {
   const settings = providerConfig(config, PROXY_PROVIDER);
-  const address = env.LLMPROXY_URL || settings.baseURL;
+  const address = env[PROXY_URL_ENV] || settings.baseURL;
   if (!address) {
-    throw new MiniplayerError(`Missing proxy address for ${route.id}: export LLMPROXY_URL=https://... (or set provider.${PROXY_PROVIDER}.baseURL in the config)`);
+    throw new MiniplayerError(`Missing proxy address for ${route.id}: export ${PROXY_URL_ENV}=https://... (or set provider.${PROXY_PROVIDER}.baseURL in the config)`);
   }
   return {
     kind: route.sdk === 'openai-compatible' ? 'openai-compatible' : 'native',
     ...(route.sdk === 'openai-compatible' ? {} : { create: SDK_FACTORIES[route.sdk] }),
     name: PROXY_PROVIDER,
     baseURL: `${address.replace(/\/+$/, '')}/${PROXY_ROUTES[route.upstream].path}`,
-    apiKey: env.LLMPROXY_KEY || settings.apiKey,
-    envKey: 'LLMPROXY_KEY',
+    apiKey: env[PROXY_KEY_ENV] || settings.apiKey,
+    envKey: PROXY_KEY_ENV,
     requiresApiKey: true,
     modelId: route.model,
   };

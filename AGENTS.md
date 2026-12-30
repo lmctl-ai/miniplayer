@@ -53,10 +53,12 @@ Project knowledge lives in `durable-memory/`. Start at `durable-memory/index.md`
 - Model ids are always `<provider>/<model>` (`src/selector.js`). A listed `miniplayer.id` matches; an unlisted model of a routed
   provider passes through; anything else fails with suggestions. No matching on other id fields.
 - `llmproxy/<provider>/<model>` is handled before the catalog (`createProxyRecord`, `proxyRoute`): address from
-  `LLMPROXY_URL`, key from `LLMPROXY_KEY` only. Never fall back to a provider's own key there. llmproxy refuses request
+  `LLMPROXY_URL`, key from `LLMPROXY_KEY`, with fallbacks to `provider.llmproxy.baseURL` and `provider.llmproxy.apiKey`.
+  Never fall back to an upstream provider's own key. llmproxy refuses request
   fields it does not know, so run the live check through it after adding one.
 - OpenAI is called with `store: false`; reasoning is replayed to the model that wrote it, on every route.
-- `miniplayer providers` / `models --routed` report key_set yes/no/keyless only.
+- `miniplayer providers` / `models --routed` report `key_set` as yes/no/keyless, never the key value.
+  `providers` also lists llmproxy if either proxy env var is nonempty, reporting `url_set` without the address value.
 
 ## Running Tests
 

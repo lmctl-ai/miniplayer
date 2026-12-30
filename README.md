@@ -92,7 +92,7 @@ No config file is needed. Export the provider's API key and pick a model by its 
 ```sh
 export ANTHROPIC_API_KEY=...
 miniplayer run -m anthropic/claude-opus-5-5 "Summarize this repository"
-miniplayer providers            # every provider: sdk, base URL, key env var, key set yes/no
+miniplayer providers            # provider routes and credential status
 miniplayer models --routed      # every routed model id, and whether its key is set
 miniplayer models --routed --provider xai --json
 ```
@@ -358,6 +358,12 @@ List providers with their route and whether the key env var is set right now (ne
 miniplayer providers
 miniplayer providers --json
 ```
+
+If either `LLMPROXY_URL` or `LLMPROXY_KEY` is nonempty, `providers` also lists `llmproxy`.
+Its `url_env` and `key_env` name the variables, and `url_set` and `key_set` report `yes` or `no`
+independently. Neither variable's value is shown. The proxy has no fixed SDK or base URL;
+those fields appear as `-` in text and `null` in JSON. The text table adds `url_env` and `url_set`
+columns only when the proxy is listed. These statuses describe the environment, not config fallbacks.
 
 Run one-shot prompt:
 

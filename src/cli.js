@@ -7,7 +7,7 @@ import { loadCatalog, listChatModels, modelListId } from './catalog.js';
 import { buildClassificationPrompt, parseClassificationOutput } from './classifier.js';
 import { loadConfig } from './config.js';
 import { MiniplayerError } from './errors.js';
-import { generateStep, knownProviderRoutes } from './providers.js';
+import { generateStep, knownProviderRoutes, PROXY_KEY_ENV, PROXY_PROVIDER, PROXY_URL_ENV } from './providers.js';
 import { Transcript, listSessions, sessionsDirectory } from './transcript.js';
 import { resolveVersionDisplay } from './version.js';
 
@@ -416,15 +416,24 @@ async function providersCommand(args, io, runtime) {
   }
   const records = await runtime.loadCatalog();
   const providers = [...knownProviderRoutes(records).values()]
-    .map((route) => ({ ...route, key_set: keyState(route.key_env, runtime.env) }))
-    .sort(byText('provider'));
+    .map((route) => ({ ...route, key_set: keyState(route.key_env, runtime.env) }));
+  const urlSet = runtime.env[PROXY_URL_ENV] ? 'yes' : 'no';
+  const keySet = keyState(PROXY_KEY_ENV, runtime.env);
+  const showProxy = urlSet === 'yes' || keySet === 'yes';
+  if (showProxy) {
+    providers.push({
+      provider: PROXY_PROVIDER, sdk: null, base_url: null,
+      key_env: PROXY_KEY_ENV, key_set: keySet, url_env: PROXY_URL_ENV, url_set: urlSet,
+    });
+  }
+  providers.sort(byText('provider'));
   if (json) {
-    io.stdout.write(`${JSON.stringify(providers.map(({ provider, sdk, base_url, key_env, key_set }) => (
-      { provider, sdk, base_url, key_env, key_set })))}\n`);
+    io.stdout.write(`${JSON.stringify(providers)}\n`);
     return 0;
   }
-  const lines = ['provider\tsdk\tbase_url\tkey_env\tkey_set', ...providers.map((p) =>
-    [p.provider, p.sdk, p.base_url ?? '-', p.key_env ?? '-', p.key_set].join('\t'))];
+  const columns = ['provider', 'sdk', 'base_url', 'key_env', 'key_set'];
+  if (showProxy) columns.push('url_env', 'url_set');
+  const lines = [columns.join('\t'), ...providers.map((p) => columns.map((column) => formatCell(p[column])).join('\t'))];
   io.stdout.write(`${lines.join('\n')}\n`);
   return 0;
 }
