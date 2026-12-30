@@ -8,6 +8,7 @@ import { WRAP_UP_PROMPT } from '../src/cli.js';
 import { main } from '../src/index.js';
 import { writeSessionNotes } from '../src/notes.js';
 import { createPolicy } from '../src/permissions.js';
+import { createProxyRecord } from '../src/providers.js';
 import { createTools } from '../src/tools/index.js';
 import { faketool, memoryIo, readSessions, routed, tempDir } from './helpers.js';
 
@@ -19,8 +20,17 @@ test('the prompt names the tools that exist, the rules, the model and the direct
   assert.match(sections.tools, /^<tools>\n- read: Read file contents\n- bash: .*\n- edit: .*\n- write: Create or overwrite files\n\nAdditional tools may be available\.\n<\/tools>$/);
   assert.match(sections.rules, /^<rules>\n- Use bash for file operations like ls, rg, find\n- Use read to examine files instead of cat or sed\.\n/);
   assert.equal(sections.project_context, '<project_context>\nProject-specific instructions and guidelines:\n\n<project_instructions path="/work/AGENTS.md">\nBe kind.\n</project_instructions>\n</project_context>');
-  assert.equal(sections.model, '<model>\nYou are powered by the model qwen2.5:14b (provider: ollama).\n</model>');
+  assert.equal(sections.model, '<model>\nYou are powered by the model ollama/qwen2.5:14b.\n</model>');
   assert.equal(sections.cwd, '<cwd>\n/work\n</cwd>');
+});
+
+test('the prompt shows the id that -m takes, the proxy prefix included, and does not change between turns', () => {
+  for (const id of ['llmproxy/anthropic/claude-x', 'openrouter/vendor/fast']) {
+    const proxied = id.startsWith('llmproxy/') ? createProxyRecord(id) : routed(id);
+    const build = () => promptSections({ cwd: '/work', tools: createTools(), record: proxied });
+    assert.equal(build().model, `<model>\nYou are powered by the model ${id}.\n</model>`);
+    assert.deepEqual(build(), build());
+  }
 });
 
 test('without tools the prompt does not mention any', () => {

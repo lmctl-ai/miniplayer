@@ -79,7 +79,7 @@ const tag = (name, text) => `<${name}>\n${text}\n</${name}>`;
 
 /** The prompt sections for one model. `outlines` maps a tool name to the list of operations it printed. */
 export function promptSections({ cwd, tools, record, files = [], outlines = {} }) {
-  const { provider, model } = modelRef(record);
+  const { id } = modelRef(record); // what -m takes, proxy prefix included
   // Without tools the prompt must not mention any: models then write tool calls as text.
   const rules = [...new Set([
     ...(tools.some(({ name }) => name === 'bash') ? ['Use bash for file operations like ls, rg, find'] : []),
@@ -102,7 +102,7 @@ export function promptSections({ cwd, tools, record, files = [], outlines = {} }
       project_context: tag('project_context', `Project-specific instructions and guidelines:\n\n${files
         .map(({ path, content }) => `<project_instructions path="${path}">\n${content}\n</project_instructions>`).join('\n\n')}`),
     } : {}),
-    model: tag('model', `You are powered by the model ${model} (provider: ${provider}).`),
+    model: tag('model', `You are powered by the model ${id}.`),
     cwd: tag('cwd', cwd.replaceAll('\\', '/')),
   };
 }
