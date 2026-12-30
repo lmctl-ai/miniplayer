@@ -1,7 +1,7 @@
 import { MiniplayerError } from './errors.js';
 import { randomUUID } from 'node:crypto';
 
-const MODELS = new Set(['Echo', 'RateLimit', 'ServerError', 'Adder', 'Compactor']);
+const MODELS = new Set(['Echo', 'RateLimit', 'ServerError', 'Adder', 'Compactor', 'Tools']);
 
 export function mockRecord(selector) {
   if (typeof selector !== 'string' || !selector.startsWith('mock/')) return null;
@@ -42,31 +42,35 @@ function numericPrompt(prompt) {
   return value;
 }
 
-/** Deterministic, keyless provider used only by miniplayer protocol tests. */
-export async function generateMock({ record, prompt, signal, state = 0, onResult }) {
+const summaryPrompt = /^You are a context summarization assistant/;
+
+/** The user's prompt is a JSON array of `{ name, input }`: call those tools, then answer with their results. */
+function mockTools(prompt, messages) {
+  const results = messages.slice(messages.findLastIndex((message) => message.role === 'user') + 1)
+    .flatMap((message) => (message.role === 'tool' ? message.content : []));
+  if (results.length) return { text: results.map(({ output }) => String(output.value)).join('\n') };
+  const last = messages.at(-1)?.content;
+  if (typeof last === 'string' && last.startsWith('[Result of tool')) return { text: last }; // tool history without tools
+  let calls;
+  try { calls = JSON.parse(prompt); } catch { return { text: prompt }; }
+  if (!Array.isArray(calls)) return { text: prompt };
+  return { toolCalls: calls.map(({ name, input }, i) => ({ toolCallId: `mock_${i}`, toolName: name, input })), finishReason: 'tool-calls' };
+}
+
+/** Deterministic, keyless provider used only by miniplayer protocol tests. Returns one step in the AI SDK's shape. */
+export async function generateMock({ record, prompt, messages = [], system = '', signal }) {
   signal?.throwIfAborted();
   const model = record.vendor_model_id;
   if (model === 'RateLimit') throw new MockProviderError(model, 429, 'mock rate limit exceeded');
   if (model === 'ServerError') throw new MockProviderError(model, 503, 'mock temporary server error');
-  const responseId = `mock-${randomUUID()}`;
-  let text;
-  let nextState = state;
-  if (model === 'Compactor') {
-    text = JSON.stringify({ summary: 'Mock compacted summary', notes: 'Mock durable notes' });
-  } else if (model === 'Echo') {
-    if (typeof prompt === 'string' && prompt.includes('"summary"') && prompt.includes('"notes"')) {
-      text = JSON.stringify({ summary: 'Echo compacted summary', notes: 'Echo durable notes' });
-    } else {
-      text = prompt;
-    }
-  } else {
-    const value = numericPrompt(prompt);
-    nextState = state + value;
-    if (!Number.isFinite(nextState)) throw new MiniplayerError('Adder result is not finite');
-    text = String(nextState);
-  }
-  onResult?.({ record, result: { response: { id: responseId, modelId: model },
-    usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0, cachedInputTokens: 0, cacheWriteInputTokens: 0 } },
-  usageConvention: 'synthetic', nextState });
-  return text;
+  let result;
+  if (summaryPrompt.test(system)) result = { text: `## Goal\n${model} compacted summary` };
+  else if (model === 'Adder') {
+    // The total so far is the last answer in the conversation.
+    const last = messages.findLast((message) => message.role === 'assistant');
+    const total = numericPrompt(prompt) + (last ? Number(last.content) : 0);
+    if (!Number.isFinite(total)) throw new MiniplayerError('Adder result is not finite');
+    result = { text: String(total) };
+  } else result = model === 'Tools' ? mockTools(prompt, messages) : { text: prompt };
+  return { finishReason: 'stop', ...result, response: { id: `mock-${randomUUID()}`, modelId: model } };
 }

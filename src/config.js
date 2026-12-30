@@ -135,6 +135,16 @@ export async function loadConfig(filePath, env = process.env) {
       }
     }
   }
+  if (config.maxSteps !== undefined && !(Number.isInteger(config.maxSteps) && config.maxSteps > 0)) {
+    throw new MiniplayerError(`Config ${resolvedPath} field "maxSteps" must be a positive integer`);
+  }
+  if (config.contextWindow !== undefined) {
+    const { contextWindow } = config;
+    if (!contextWindow || typeof contextWindow !== 'object' || Array.isArray(contextWindow)
+      || !Object.values(contextWindow).every((tokens) => Number.isInteger(tokens) && tokens > 0)) {
+      throw new MiniplayerError(`Config ${resolvedPath} field "contextWindow" must map model ids to positive integers`);
+    }
+  }
   if (config.requestTimeoutMs !== undefined) resolveRequestTimeoutMs(config, {});
 
   return config;

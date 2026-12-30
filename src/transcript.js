@@ -132,6 +132,12 @@ export class Transcript {
     return path.reverse();
   }
 
+  /** The `provider/model` that last answered here. */
+  get lastModel() {
+    const last = this.activePath().findLast((entry) => entry.type === 'model_change');
+    return last ? `${last.provider}/${last.modelId}` : undefined;
+  }
+
   makeDirectory() {
     const directory = dirname(this.path);
     mkdirSync(directory, { recursive: true, mode: 0o700 });

@@ -7,7 +7,6 @@ import { buildInitialSystemPrompt } from '../src/prompt-builder.js';
 import { loadConfig } from '../src/config.js';
 import { routed } from './helpers.js';
 import { AcpAgent } from '../src/acp.js';
-import { SessionStore } from '../src/session-store.js';
 
 test('buildInitialSystemPrompt respects includeContextFiles option', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'miniplayer-prompt-ctx-'));
@@ -55,23 +54,23 @@ test('ACP agent respects system override and contextFiles: false', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'miniplayer-acp-ctx-'));
   try {
     writeFileSync(join(dir, 'AGENTS.md'), 'ACP agents content');
-    const store = new SessionStore(dir);
-    const runtime = { env: { MINIPLAYER_HOME: dir }, loadConfig: async () => ({ contextFiles: false }), loadCatalog: async () => [routed('ollama/test')] };
+    let seen;
+    const runtime = { env: { MINIPLAYER_HOME: dir }, loadConfig: async () => ({ contextFiles: false }), loadCatalog: async () => [routed('ollama/test')], generate: async ({ system }) => { seen = system; return 'ok'; } };
 
     // 1. contextFiles: false from config
-    const agent1 = new AcpAgent({ store, runtime, model: 'ollama/test', send: () => {} });
+    const agent1 = new AcpAgent({ runtime, model: 'ollama/test', send: () => {} });
     await agent1.handle('initialize', { protocolVersion: 1 });
     const s1 = await agent1.handle('session/new', { cwd: dir, mcpServers: [] });
-    const live1 = agent1.loaded.get(s1.sessionId);
-    assert.ok(!live1.systemPrompt.includes('ACP agents content'), 'contextFiles: false should omit AGENTS.md');
-    assert.ok(live1.systemPrompt.includes('You are running in directory:'), 'preamble should still be present');
+    await agent1.handle('session/prompt', { sessionId: s1.sessionId, prompt: [{ type: 'text', text: 'x' }] });
+    assert.ok(!seen.includes('ACP agents content'), 'contextFiles: false should omit AGENTS.md');
+    assert.ok(seen.includes('You are running in directory:'), 'preamble should still be present');
 
     // 2. system override: caller owns the entire system prompt
-    const agent2 = new AcpAgent({ store, runtime, model: 'mock/Echo', send: () => {}, system: 'Caller owns ACP prompt' });
+    const agent2 = new AcpAgent({ runtime, model: 'ollama/test', send: () => {}, system: 'Caller owns ACP prompt' });
     await agent2.handle('initialize', { protocolVersion: 1 });
     const s2 = await agent2.handle('session/new', { cwd: dir, mcpServers: [] });
-    const live2 = agent2.loaded.get(s2.sessionId);
-    assert.equal(live2.systemPrompt, 'Caller owns ACP prompt');
+    await agent2.handle('session/prompt', { sessionId: s2.sessionId, prompt: [{ type: 'text', text: 'x' }] });
+    assert.equal(seen, 'Caller owns ACP prompt');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

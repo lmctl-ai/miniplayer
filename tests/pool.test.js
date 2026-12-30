@@ -14,6 +14,9 @@ async function fixtureRecords() {
   return loadCatalog(fixturePath);
 }
 
+/** Plan and select in one go, as one turn of the agent does. */
+const select = async ({ generate, signal, ...options }) => generateFromSelection({ plan: createExecutionPlan(options), generate, signal });
+
 function memoryIo(input = '') {
   let stdout = '';
   let stderr = '';
@@ -34,10 +37,9 @@ test('random pool selection always picks a member of the configured pool', async
   const records = await fixtureRecords();
   const config = { pool: ['openrouter/vendor/fast', 'openai/unique-model'] };
   for (const random of [() => 0, () => 0.999]) {
-    const chosen = await generateFromSelection({
+    const chosen = await select({
       config,
       records,
-      prompt: 'hello',
       env: { OPENROUTER_API_KEY: 'or-key', OPENAI_API_KEY: 'oa-key' },
       random,
       generate: async ({ record }) => record.record_id,
@@ -50,10 +52,9 @@ test('ordered pool always calls its first healthy entry', async () => {
   const records = await fixtureRecords();
   for (const random of [() => 0, () => 0.999]) {
     const calls = [];
-    const result = await generateFromSelection({
+    const result = await select({
       config: { pool: ['openrouter/vendor/fast', 'openai/unique-model'], poolOrdered: true },
       records,
-      prompt: 'hello',
       env: { OPENROUTER_API_KEY: 'or-key', OPENAI_API_KEY: 'oa-key' },
       random,
       generate: async ({ record }) => {
@@ -73,10 +74,9 @@ for (const failure of [
   test(`ordered pool reaches its second entry after ${failure.code ?? failure.statusCode}`, async () => {
     const records = await fixtureRecords();
     const calls = [];
-    const result = await generateFromSelection({
+    const result = await select({
       config: { pool: ['openrouter/vendor/fast', 'openai/unique-model'], poolOrdered: true },
       records,
-      prompt: 'hello',
       env: { OPENROUTER_API_KEY: 'or-key', OPENAI_API_KEY: 'oa-key' },
       generate: async ({ record }) => {
         calls.push(record.record_id);
@@ -114,11 +114,10 @@ test('ollama is planned without a host or API key', async () => {
 test('-m bypasses a configured pool entirely', async () => {
   const records = await fixtureRecords();
   const calls = [];
-  const result = await generateFromSelection({
+  const result = await select({
     explicitSelector: 'openai/unique-model',
     config: { pool: ['missing-selector'] },
     records,
-    prompt: 'hello',
     env: {},
     generate: async ({ record }) => {
       calls.push(record.record_id);
@@ -132,10 +131,9 @@ test('-m bypasses a configured pool entirely', async () => {
 test('HTTP 429 advances to the next randomized candidate', async () => {
   const records = await fixtureRecords();
   const calls = [];
-  const result = await generateFromSelection({
+  const result = await select({
     config: { pool: ['openrouter/vendor/fast', 'openai/unique-model'] },
     records,
-    prompt: 'hello',
     env: { OPENROUTER_API_KEY: 'or-key', OPENAI_API_KEY: 'oa-key' },
     random: () => 0.999,
     generate: async ({ record }) => {
@@ -292,17 +290,21 @@ test('debug mode identifies the pool model being attempted', async () => {
 test('injected environment reaches the generation call', async () => {
   const records = await fixtureRecords();
   const env = { OPENROUTER_API_KEY: 'injected-key' };
-  await generateFromSelection({
-    explicitSelector: 'openrouter/vendor/fast',
-    config: {},
-    records,
-    prompt: 'hello',
-    env,
-    generate: async (options) => {
-      assert.equal(options.env, env);
-      return 'ok';
-    },
+  let seen;
+  await main(['run', '-m', 'openrouter/vendor/fast', 'hello'], memoryIo(), {
+    env, loadConfig: async () => ({}), loadCatalog: async () => records, generate: async (options) => { seen = options.env; return 'ok'; },
   });
+  assert.equal(seen, env);
+});
+
+test('explicit cancellation cannot fail over to another model', async () => {
+  const controller = new AbortController();
+  let attempts = 0;
+  await assert.rejects(select({
+    config: { pool: ['ollama/one', 'ollama/two'], poolOrdered: true }, records: [routed('ollama/test')], signal: controller.signal,
+    generate: async () => { attempts += 1; controller.abort(); throw new Error('request aborted'); },
+  }), /abort/i);
+  assert.equal(attempts, 1);
 });
 
 test('only rate-limit and connectivity errors qualify for failover', () => {
@@ -378,10 +380,9 @@ test('built-in pool pins ollama first and deepseek second across 200 shuffles', 
 
 test('unconfigured ollama primary fails over to metered deepseek after HTTP 429', async () => {
   const calls = [];
-  const result = await generateFromSelection({
+  const result = await select({
     config: {},
     records: builtInCatalogRecords(),
-    prompt: 'hello',
     env: { DEEPSEEK_API_KEY: 'ds-key', OPENROUTER_API_KEY: 'or-key' },
     random: () => 0.999,
     generate: async ({ record }) => {

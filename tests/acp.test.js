@@ -1,95 +1,84 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { statSync } from 'node:fs';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
-import { AcpAgent, serveAcp } from '../src/acp.js';
-import { SessionStore } from '../src/session-store.js';
-import { routed } from './helpers.js';
-import { generateFromSelection } from '../src/pool.js';
 
-function setup(t, generate = async ({ prompt: text, onResult, record }) => {
-  onResult?.({ record, result: { response: { id: 'mock-response' }, usage: { inputTokens: 1, outputTokens: 2 } } });
-  return `reply:${text}`;
-}) {
-  const cwd = mkdtempSync(join(tmpdir(), 'miniplayer-acp-'));
-  t.after(() => rmSync(cwd, { recursive: true, force: true }));
-  const store = new SessionStore(cwd);
+import { AcpAgent, serveAcp } from '../src/acp.js';
+import { readPackageVersion } from '../src/version.js';
+import { readSessions, routed, tempDir, toolCall } from './helpers.js';
+
+function setup(t, generate = async ({ prompt: text }) => ({ text: `reply:${text}`, response: { id: 'mock-response' }, usage: { inputTokens: 1, outputTokens: 2 } })) {
+  const cwd = tempDir(t);
   const updates = [];
   const runtime = { env: { MINIPLAYER_HOME: cwd }, loadConfig: async () => ({}), loadCatalog: async () => [routed('ollama/test')], generate, random: () => 0 };
-  const agent = new AcpAgent({ store, runtime, model: 'ollama/test', send: value => updates.push(value) });
-  return { cwd, store, updates, runtime, agent };
+  const connect = (options = {}) => new AcpAgent({ runtime, model: 'ollama/test', send: value => updates.push(value.params.update), ...options });
+  const messages = id => readSessions(cwd).find(session => session.header.id === id).messages.filter(message => message.role !== 'system');
+  const answers = id => messages(id).filter(message => message.role === 'assistant').map(message => message.content[0]?.text);
+  return { cwd, updates, runtime, connect, agent: connect(), messages, answers };
 }
+/** Mock models must work without a config or a catalog. */
+const offline = runtime => Object.assign(runtime, {
+  loadConfig: async () => { throw new Error('config must not be read'); }, loadCatalog: async () => { throw new Error('catalog must not be read'); },
+});
 const initialize = agent => agent.handle('initialize', { protocolVersion: 1, clientCapabilities: {} });
 const prompt = (sessionId, text) => ({ sessionId, prompt: [{ type: 'text', text }] });
 
-test('ACP creates private metadata sessions with live context', async t => {
-  const { cwd, store, agent, runtime } = setup(t);
-  const init = await initialize(agent);
-  assert.equal(init.agentCapabilities.loadSession, true);
+test('ACP stores each session privately, one message per entry', async t => {
+  const { cwd, agent, messages } = setup(t);
+  assert.deepEqual((await initialize(agent)).agentCapabilities, { loadSession: true, promptCapabilities: {}, sessionCapabilities: { resume: {} } });
   const { sessionId } = await agent.handle('session/new', { cwd, mcpServers: [] });
-  if (process.platform !== 'win32') assert.equal(statSync(store.path(sessionId)).mode & 0o777, 0o600);
   assert.deepEqual(await agent.handle('session/prompt', prompt(sessionId, 'one')), { stopReason: 'end_turn' });
-  const session = store.load(sessionId);
-  assert.equal(session.turns.length, 1);
-  assert.equal(session.turns[0].input.text, 'one');
-  assert.equal(session.turns[0].output.text, 'reply:one');
-  assert.notEqual(session.turns[0].responseId, 'mock-response');
-  assert.equal(session.turns[0].nativeResponseId, 'mock-response');
-  assert.deepEqual(session.turns[0].usage, { inputTokens: 1, outputTokens: 2 });
-  assert.equal(session.model, 'test');
-  assert.equal(session.provider, 'ollama');
-  assert.equal('messages' in session, false);
-  assert.equal(readFileSync(store.path(sessionId), 'utf8').includes('apiKey'), false);
+  const [question, answer] = messages(sessionId);
+  assert.deepEqual(question.content, [{ type: 'text', text: 'one' }]);
+  assert.deepEqual(answer.content, [{ type: 'text', text: 'reply:one' }]);
+  assert.deepEqual([answer.provider, answer.model, answer.responseId, answer.usage.totalTokens], ['ollama', 'test', 'mock-response', 3]);
+  const [{ path }] = readSessions(cwd);
+  if (process.platform !== 'win32') assert.equal(statSync(path).mode & 0o777, 0o600);
   await agent.handle('session/prompt', prompt(sessionId, 'two'));
-  assert.equal(store.load(sessionId).turns.length, 2);
+  assert.equal(messages(sessionId).length, 4);
 });
 
 test('ACP session/load resumes a stored session on a new connection with its history', async t => {
   const seen = [];
-  const { cwd, store, runtime, agent } = setup(t, async ({ prompt: text, messages, onResult, record }) => {
-    seen.push({ text, messages });
-    onResult?.({ record, result: { usage: { inputTokens: 1, outputTokens: 1 } } });
-    return `reply:${text}`;
-  });
+  const { cwd, agent, connect, updates, messages } = setup(t, async ({ prompt: text, messages: sent }) => { seen.push(sent); return `reply:${text}`; });
   await initialize(agent);
   const { sessionId } = await agent.handle('session/new', { cwd, mcpServers: [] });
   await agent.handle('session/prompt', prompt(sessionId, 'remember 7'));
 
-  const updates = [];
-  const next = new AcpAgent({ store, runtime, model: 'ollama/test', send: value => updates.push(value) });
+  updates.length = 0;
+  const next = connect();
   await initialize(next);
   assert.deepEqual(await next.handle('session/load', { cwd, sessionId, mcpServers: [] }), { sessionId });
-  assert.deepEqual(updates.map(u => [u.params.update.sessionUpdate, u.params.update.content.text]),
+  assert.deepEqual(updates.map(update => [update.sessionUpdate, update.content.text]),
     [['user_message_chunk', 'remember 7'], ['agent_message_chunk', 'reply:remember 7']]);
   await next.handle('session/prompt', prompt(sessionId, 'add 5'));
-  assert.deepEqual(seen.at(-1).messages, [
+  assert.deepEqual(seen.at(-1), [
     { role: 'user', content: 'remember 7' }, { role: 'assistant', content: 'reply:remember 7' },
     { role: 'user', content: 'add 5' },
   ]);
-  assert.equal(store.load(sessionId).turns.length, 2);
+  assert.equal(messages(sessionId).length, 4);
+  updates.length = 0;
   assert.deepEqual(await next.handle('session/resume', { cwd, sessionId, mcpServers: [] }), { sessionId });
+  assert.deepEqual(updates, [], 'resume does not replay');
 });
 
 test('ACP session/load refuses unknown sessions, another directory and relative cwd', async t => {
-  const { cwd, runtime, store } = setup(t);
-  const agent = new AcpAgent({ store, runtime, model: 'ollama/test', send: () => {} });
+  const { cwd, agent } = setup(t);
   await initialize(agent);
   await assert.rejects(agent.handle('session/load', { cwd, sessionId: '00000000-0000-4000-8000-000000000000', mcpServers: [] }), /does not exist/);
   const { sessionId } = await agent.handle('session/new', { cwd, mcpServers: [] });
-  const other = mkdtempSync(join(tmpdir(), 'miniplayer-acp-other-'));
-  t.after(() => rmSync(other, { recursive: true, force: true }));
-  await assert.rejects(agent.handle('session/load', { cwd: other, sessionId, mcpServers: [] }), /belongs to/);
+  await agent.handle('session/prompt', prompt(sessionId, 'one'));
+  await assert.rejects(agent.handle('session/load', { cwd: tempDir(t), sessionId, mcpServers: [] }), /belongs to/);
   await assert.rejects(agent.handle('session/load', { cwd: 'rel', sessionId, mcpServers: [] }), /absolute/);
 });
 
 test('invalid config causes session/new to throw error naming file and field', async t => {
-  const { cwd, store, runtime } = setup(t);
+  const { cwd, runtime, connect } = setup(t);
+  offline(runtime);
   runtime.loadConfig = async () => {
     throw new Error('Config /path/to/bad.json field "tools" must be an array');
   };
-  const agent = new AcpAgent({ store, runtime, model: 'ollama/test', send: () => {} });
+  const agent = connect({ model: 'ollama/test' });
   await initialize(agent);
   await assert.rejects(
     agent.handle('session/new', { cwd, mcpServers: [] }),
@@ -97,44 +86,26 @@ test('invalid config causes session/new to throw error naming file and field', a
   );
 });
 
-test('cancel persists the input with aborted status and available usage', async t => {
+test('cancel persists the input and an aborted reply', async t => {
   let started;
   const ready = new Promise(resolve => { started = resolve; });
-  const { cwd, agent, store } = setup(t, async ({ signal, onResult, record }) => {
+  const { cwd, agent, messages } = setup(t, ({ signal }) => new Promise((resolve, reject) => {
+    signal.addEventListener('abort', () => reject(signal.reason), { once: true });
     started();
-    return new Promise((resolve, reject) => signal.addEventListener('abort', () => {
-      onResult?.({ record, result: { response: { id: 'cancelled-response', modelId: 'test-native' }, usage: { inputTokens: 4 } } });
-      reject(signal.reason);
-    }, { once: true }));
-  });
+  }));
   await initialize(agent);
   const { sessionId } = await agent.handle('session/new', { cwd, mcpServers: [] });
   const pending = agent.handle('session/prompt', prompt(sessionId, 'hang'));
   await ready;
   await agent.handle('session/cancel', { sessionId });
   assert.deepEqual(await pending, { stopReason: 'cancelled' });
-  const turn = store.load(sessionId).turns[0];
-  assert.equal(turn.status, 'aborted');
-  assert.equal(turn.input.text, 'hang');
-  assert.equal(turn.output, undefined);
-  assert.deepEqual(turn.usage, { inputTokens: 4 });
-  assert.notEqual(turn.responseId, 'cancelled-response');
-  assert.equal(turn.nativeResponseId, 'cancelled-response');
-  assert.equal(turn.provider, 'ollama');
-  assert.equal(turn.model, 'test-native');
-});
-
-test('explicit cancellation cannot fail over to another model', async () => {
-  const controller = new AbortController(); let attempts = 0;
-  await assert.rejects(generateFromSelection({
-    config: { pool: ['ollama/one', 'ollama/two'], poolOrdered: true }, records: [routed('ollama/test')], signal: controller.signal,
-    generate: async () => { attempts++; controller.abort(); throw new Error('request aborted'); },
-  }), /abort/i);
-  assert.equal(attempts, 1);
+  const [question, reply] = messages(sessionId);
+  assert.equal(question.content[0].text, 'hang');
+  assert.deepEqual([reply.stopReason, reply.content, reply.model], ['aborted', [], 'test']);
 });
 
 test('ACP validates handshake, content, and unsupported operations', async t => {
-  const { cwd, agent, store } = setup(t);
+  const { cwd, agent, messages } = setup(t);
   await assert.rejects(agent.handle('session/new', { cwd, mcpServers: [] }), /initialize/);
   await initialize(agent);
   await assert.rejects(initialize(agent), /already initialized/);
@@ -144,64 +115,46 @@ test('ACP validates handshake, content, and unsupported operations', async t => 
   await assert.rejects(agent.handle('session/prompt', { sessionId, prompt: [{ type: 'image', data: 'bad' }] }), /text and resource_link/);
   await assert.rejects(agent.handle('session/set_mode', { sessionId, modeId: 'yolo' }), /Method not found/);
   await agent.handle('session/prompt', { sessionId, prompt: [{ type: 'resource_link', uri: 'file:///not-read', name: 'reference' }] });
-  assert.match(store.load(sessionId).turns[0].input.text, /file:\/\/\/not-read/);
+  assert.match(messages(sessionId)[0].content[0].text, /file:\/\/\/not-read/);
 });
 
-test('store lock refuses another writer and releases idempotently', t => {
-  const { cwd, store } = setup(t);
-  const session = store.create(cwd, 'ollama/test');
-  const release = store.lock(session.id);
-  assert.throws(() => new SessionStore(cwd).lock(session.id), /busy/);
-  release(); release();
-  store.lock(session.id)();
-});
-
-test('provider error preserves the input with failed status and no invented output', async t => {
-  const { cwd, agent, store } = setup(t, async ({ onResult, record }) => {
-    onResult?.({ record, result: { response: { id: 'failed-response' }, usage: { inputTokens: 6 } } });
-    throw new Error('original upstream authentication failure');
-  });
+test('provider error preserves the input with an error reply and no invented output', async t => {
+  const { cwd, agent, messages } = setup(t, async () => { throw new Error('original upstream authentication failure'); });
   await initialize(agent);
   const { sessionId } = await agent.handle('session/new', { cwd, mcpServers: [] });
   await assert.rejects(agent.handle('session/prompt', prompt(sessionId, 'hi')), /original upstream authentication failure/);
-  const turn = store.load(sessionId).turns[0];
-  assert.equal(turn.status, 'failed');
-  assert.equal(turn.input.text, 'hi');
-  assert.equal(turn.output, undefined);
-  assert.deepEqual(turn.usage, { inputTokens: 6 });
-  assert.notEqual(turn.responseId, 'failed-response');
-  assert.equal(turn.nativeResponseId, 'failed-response');
-  assert.equal(turn.provider, 'ollama');
-  assert.equal(turn.model, 'test');
-  store.lock(sessionId)();
+  const [question, reply] = messages(sessionId);
+  assert.equal(question.content[0].text, 'hi');
+  assert.deepEqual([reply.stopReason, reply.errorMessage, reply.content], ['error', 'original upstream authentication failure', []]);
 });
 
-test('mock Echo is exact and mock Adder retains state across ACP turns', async t => {
-  const { cwd, store, updates } = setup(t);
-  const echoAgent = new AcpAgent({ store, runtime: { env: { MINIPLAYER_HOME: cwd }, loadConfig: async () => ({}), loadCatalog: async () => [routed('ollama/test')], random: () => 0 }, model: 'mock/Echo', send: value => updates.push(value) });
-  await initialize(echoAgent);
-  const echo = await echoAgent.handle('session/new', { cwd, mcpServers: [] });
-  await echoAgent.handle('session/prompt', prompt(echo.sessionId, '  hello 🌍\n'));
-  await echoAgent.handle('session/prompt', prompt(echo.sessionId, 'two\twords'));
-  assert.deepEqual(store.load(echo.sessionId).turns.map(turn => turn.output.text), ['  hello 🌍\n', 'two\twords']);
+test('mock Echo is exact and mock Adder continues from the conversation, across connections too', async t => {
+  const { cwd, runtime, connect, answers, messages } = setup(t);
+  offline(runtime);
+  const echo = connect({ model: 'mock/Echo' });
+  await initialize(echo);
+  const { sessionId: echoed } = await echo.handle('session/new', { cwd, mcpServers: [] });
+  await echo.handle('session/prompt', prompt(echoed, '  hello 🌍\n'));
+  await echo.handle('session/prompt', prompt(echoed, 'two\twords'));
+  assert.deepEqual(answers(echoed), ['  hello 🌍\n', 'two\twords']);
 
-  const adderAgent = new AcpAgent({ store, runtime: { env: { MINIPLAYER_HOME: cwd }, loadConfig: async () => ({}), loadCatalog: async () => [routed('ollama/test')], random: () => 0 }, model: 'mock/Adder', send: value => updates.push(value) });
-  await initialize(adderAgent);
-  const { sessionId } = await adderAgent.handle('session/new', { cwd, mcpServers: [] });
-  await adderAgent.handle('session/prompt', prompt(sessionId, '2'));
-  await adderAgent.handle('session/prompt', prompt(sessionId, '3'));
-  const session = store.load(sessionId);
-  assert.deepEqual(session.turns.map(turn => turn.output.text), ['2', '5']);
-  assert.deepEqual(session.turns[0].usage, { inputTokens: 0, outputTokens: 0, totalTokens: 0, cachedInputTokens: 0, cacheWriteInputTokens: 0 });
-  assert.equal(session.turns[0].usageConvention, 'synthetic');
-  assert.equal(session.turns.length, 2);
-  assert.equal(session.provider, 'mock');
-  assert.equal(session.model, 'Adder');
+  const adder = connect({ model: 'mock/Adder' });
+  await initialize(adder);
+  const { sessionId } = await adder.handle('session/new', { cwd, mcpServers: [] });
+  await adder.handle('session/prompt', prompt(sessionId, '2'));
+  await adder.handle('session/prompt', prompt(sessionId, '3'));
+  const next = connect({ model: undefined });
+  await initialize(next);
+  await next.handle('session/load', { cwd, sessionId, mcpServers: [] });
+  await next.handle('session/prompt', prompt(sessionId, '4'));
+  assert.deepEqual(answers(sessionId), ['2', '5', '9']);
+  assert.deepEqual([messages(sessionId)[1].provider, messages(sessionId)[1].model, messages(sessionId)[1].usage.totalTokens], ['mock', 'Adder', 0]);
 });
 
 test('mock Adder rejects invalid input without changing its accumulator', async t => {
-  const { cwd, agent, store } = setup(t);
-  const mockAgent = new AcpAgent({ store, runtime: { env: { MINIPLAYER_HOME: cwd }, loadConfig: async () => ({}), loadCatalog: async () => [routed('ollama/test')], random: () => 0 }, model: 'mock/Adder', send: () => {} });
+  const { cwd, runtime, connect, messages, answers } = setup(t);
+  offline(runtime);
+  const mockAgent = connect({ model: 'mock/Adder' });
   await initialize(mockAgent);
   const { sessionId } = await mockAgent.handle('session/new', { cwd, mcpServers: [] });
   await mockAgent.handle('session/prompt', prompt(sessionId, '4'));
@@ -209,15 +162,16 @@ test('mock Adder rejects invalid input without changing its accumulator', async 
     await assert.rejects(mockAgent.handle('session/prompt', prompt(sessionId, value)), error);
   }
   await mockAgent.handle('session/prompt', prompt(sessionId, '6'));
-  const turns = store.load(sessionId).turns;
-  assert.equal(turns[0].output.text, '4');
-  assert.equal(turns.at(-1).output.text, '10');
-  assert.ok(turns.slice(1, -1).every(turn => turn.status === 'failed' && turn.output === undefined));
+  const replies = messages(sessionId).filter(message => message.role === 'assistant');
+  assert.equal(answers(sessionId)[0], '4');
+  assert.equal(answers(sessionId).at(-1), '10');
+  assert.ok(replies.slice(1, -1).every(reply => reply.stopReason === 'error' && reply.content.length === 0));
 });
 
 test('mock Adder cancellation does not commit its pending result', async t => {
-  const { cwd, agent, store } = setup(t);
-  const mockAgent = new AcpAgent({ store, runtime: { env: { MINIPLAYER_HOME: cwd }, loadConfig: async () => { throw new Error('no config'); }, loadCatalog: async () => { throw new Error('no catalog'); } }, model: 'mock/Adder', send: () => {} });
+  const { cwd, runtime, connect, answers } = setup(t);
+  offline(runtime);
+  const mockAgent = connect({ model: 'mock/Adder' });
   await initialize(mockAgent);
   const { sessionId } = await mockAgent.handle('session/new', { cwd, mcpServers: [] });
   await mockAgent.handle('session/prompt', prompt(sessionId, '1'));
@@ -225,58 +179,63 @@ test('mock Adder cancellation does not commit its pending result', async t => {
   await mockAgent.handle('session/cancel', { sessionId });
   assert.deepEqual(await pending, { stopReason: 'cancelled' });
   await mockAgent.handle('session/prompt', prompt(sessionId, '2'));
-  assert.equal(store.load(sessionId).turns.at(-1).output.text, '3');
+  assert.equal(answers(sessionId).at(-1), '3');
 });
 
 test('mock Adder state is isolated between concurrent sessions', async t => {
-  const { cwd, agent, store } = setup(t);
-  const mockAgent = new AcpAgent({ store, runtime: { env: { MINIPLAYER_HOME: cwd }, loadConfig: async () => { throw new Error('no config'); }, loadCatalog: async () => { throw new Error('no catalog'); } }, model: 'mock/Adder', send: () => {} });
+  const { cwd, runtime, connect, answers } = setup(t);
+  offline(runtime);
+  const mockAgent = connect({ model: 'mock/Adder' });
   await initialize(mockAgent);
   const first = await mockAgent.handle('session/new', { cwd, mcpServers: [] });
   const second = await mockAgent.handle('session/new', { cwd, mcpServers: [] });
   await Promise.all([mockAgent.handle('session/prompt', prompt(first.sessionId, '2')), mockAgent.handle('session/prompt', prompt(second.sessionId, '7'))]);
-  assert.equal(store.load(first.sessionId).turns[0].output.text, '2');
-  assert.equal(store.load(second.sessionId).turns[0].output.text, '7');
+  assert.equal(answers(first.sessionId)[0], '2');
+  assert.equal(answers(second.sessionId)[0], '7');
 });
 
 test('concurrent prompts on one mock session reject without advancing state twice', async t => {
-  const { cwd, agent, store } = setup(t);
-  const mockAgent = new AcpAgent({ store, runtime: { env: { MINIPLAYER_HOME: cwd }, loadConfig: async () => { throw new Error('no config'); }, loadCatalog: async () => { throw new Error('no catalog'); } }, model: 'mock/Adder', send: () => {} });
+  const { cwd, runtime, connect, answers } = setup(t);
+  offline(runtime);
+  const mockAgent = connect({ model: 'mock/Adder' });
   await initialize(mockAgent);
   const { sessionId } = await mockAgent.handle('session/new', { cwd, mcpServers: [] });
   const first = mockAgent.handle('session/prompt', prompt(sessionId, '2'));
   await assert.rejects(mockAgent.handle('session/prompt', prompt(sessionId, '99')), /active prompt/);
   await first;
-  assert.equal(store.load(sessionId).turns.length, 1);
-  assert.equal(store.load(sessionId).turns[0].output.text, '2');
+  assert.equal(answers(sessionId).length, 1);
+  assert.equal(answers(sessionId)[0], '2');
 });
 
 test('mock Echo preserves ordering across multiple content blocks', async t => {
-  const { cwd, agent, store } = setup(t);
-  const mockAgent = new AcpAgent({ store, runtime: { env: { MINIPLAYER_HOME: cwd }, loadConfig: async () => { throw new Error('no config'); }, loadCatalog: async () => { throw new Error('no catalog'); } }, model: 'mock/Echo', send: () => {} });
+  const { cwd, runtime, connect, answers } = setup(t);
+  offline(runtime);
+  const mockAgent = connect({ model: 'mock/Echo' });
   await initialize(mockAgent);
   const { sessionId } = await mockAgent.handle('session/new', { cwd, mcpServers: [] });
   await mockAgent.handle('session/prompt', { sessionId, prompt: [
     { type: 'text', text: 'first' }, { type: 'resource_link', name: 'ref', uri: 'file:///tmp/ref' }, { type: 'text', text: 'last' },
   ] });
-  assert.equal(store.load(sessionId).turns[0].output.text, 'first\n[Resource: ref] file:///tmp/ref\nlast');
+  assert.equal(answers(sessionId)[0], 'first\n[Resource: ref] file:///tmp/ref\nlast');
 });
 
 test('a fresh ACP agent cannot prompt an old session ID from disk', async t => {
-  const { cwd, store, runtime } = setup(t);
-  const first = new AcpAgent({ store, runtime, model: 'mock/Echo', send: () => {} });
+  const { cwd, runtime, connect } = setup(t);
+  offline(runtime);
+  const first = connect({ model: 'mock/Echo' });
   await initialize(first);
   const { sessionId } = await first.handle('session/new', { cwd, mcpServers: [] });
   await first.handle('session/prompt', prompt(sessionId, 'saved'));
-  const fresh = new AcpAgent({ store, runtime, model: 'mock/Echo', send: () => {} });
+  const fresh = connect({ model: 'mock/Echo' });
   await initialize(fresh);
   await assert.rejects(fresh.handle('session/prompt', prompt(sessionId, 'replayed')), /created or loaded on this connection/);
 });
 
 test('mock ACP errors preserve deterministic status data', async t => {
-  const { cwd, store } = setup(t);
+  const { cwd, runtime, connect, messages } = setup(t);
+  offline(runtime);
   for (const [model, status, message] of [['RateLimit', 429, 'mock rate limit exceeded'], ['ServerError', 503, 'mock temporary server error']]) {
-    const agent = new AcpAgent({ store, runtime: { env: { MINIPLAYER_HOME: cwd }, loadConfig: async () => ({}), loadCatalog: async () => [routed('ollama/test')], random: () => 0 }, model: `mock/${model}`, send: () => {} });
+    const agent = connect({ model: `mock/${model}` });
     await initialize(agent);
     const { sessionId } = await agent.handle('session/new', { cwd, mcpServers: [] });
     await assert.rejects(agent.handle('session/prompt', prompt(sessionId, 'test')), error => {
@@ -285,32 +244,24 @@ test('mock ACP errors preserve deterministic status data', async t => {
       assert.equal(error.message, message);
       return true;
     });
-    assert.equal(store.load(sessionId).turns[0].status, 'failed');
+    assert.equal(messages(sessionId)[1].stopReason, 'error');
   }
 });
 
 test('explicit mock ACP selection is fully offline and bypasses config/catalog', async t => {
-  const { cwd, store } = setup(t);
-  let configCalls = 0; let catalogCalls = 0;
-  const agent = new AcpAgent({ store, model: 'mock/Echo', runtime: {
-    env: { MINIPLAYER_HOME: cwd },
-    loadConfig: async () => { configCalls += 1; throw new Error('config must not be read'); },
-    loadCatalog: async () => { catalogCalls += 1; throw new Error('catalog must not be read'); },
-  }, send: () => {} });
+  const { cwd, runtime, connect, answers } = setup(t);
+  offline(runtime);
+  const agent = connect({ model: 'mock/Echo' });
   await initialize(agent);
   const { sessionId } = await agent.handle('session/new', { cwd, mcpServers: [] });
   await agent.handle('session/prompt', prompt(sessionId, 'offline echo'));
-  assert.equal(store.load(sessionId).turns[0].output.text, 'offline echo');
-  assert.equal(configCalls, 0);
-  assert.equal(catalogCalls, 0);
+  assert.equal(answers(sessionId)[0], 'offline echo');
 });
 
 test('unknown mock models fail before config or catalog access', async t => {
-  const { cwd, store } = setup(t);
-  const agent = new AcpAgent({ store, model: 'mock/Unknown', runtime: {
-    env: { MINIPLAYER_HOME: cwd }, loadConfig: async () => { throw new Error('config must not be read'); },
-    loadCatalog: async () => { throw new Error('catalog must not be read'); },
-  }, send: () => {} });
+  const { cwd, runtime, connect } = setup(t);
+  offline(runtime);
+  const agent = connect({ model: 'mock/Unknown' });
   await initialize(agent);
   const { sessionId } = await agent.handle('session/new', { cwd, mcpServers: [] });
   await assert.rejects(agent.handle('session/prompt', prompt(sessionId, 'x')), /Unknown mock model/);
@@ -336,7 +287,7 @@ test('wire server emits only JSON-RPC, responds to malformed input and stays ali
 });
 
 test('wire request IDs may be reused after the prior request completes', async t => {
-  const { cwd, runtime } = setup(t);
+  const { runtime } = setup(t);
   const stdin = new PassThrough(); let output = '';
   const io = { stdin, stdout: { write: chunk => { output += chunk; } }, stderr: { write() {} } };
   const running = serveAcp(['-m', 'mock/Echo'], io, runtime);
@@ -358,87 +309,40 @@ test('wire request IDs may be reused after the prior request completes', async t
   assert.match(responses[1].error.message, /already initialized/);
 });
 
-test('ACP scopes repeated native tool IDs per turn and preserves event timestamps', async t => {
-  const calls = [];
-  const { cwd, store, agent, updates } = setup(t, async ({ onToolEvent, onResult, record }) => {
-    const timestamp = new Date().toISOString();
-    onToolEvent?.({ type: 'tool_call', toolName: 'read_file', toolCallId: 'same', timestamp, input: { path: 'x' } });
-    onToolEvent?.({ type: 'tool_result', toolName: 'read_file', toolCallId: 'same', timestamp, result: { content: 'x' } });
-    const responseId = `response-${calls.length + 1}`; calls.push(responseId);
-    const result = { response: { id: responseId, modelId: 'test' }, usage: { inputTokens: 1, outputTokens: 1 }, steps: [{ usage: { inputTokens: 1, outputTokens: 1 }, response: { id: responseId, modelId: 'test' }, toolCalls: [{ toolCallId: 'same', toolName: 'read_file' }] }] };
-    onResult?.({ record, result, usageConvention: 'unknown' });
-    return 'done';
-  });
-  await initialize(agent);
-  const { sessionId } = await agent.handle('session/new', { cwd, mcpServers: [] });
-  await agent.handle('session/prompt', prompt(sessionId, 'one'));
-  const first = store.load(sessionId).turns[0];
-  const firstId = first.toolEvents[0].toolCallId;
-  const firstTimestamp = first.toolEvents[0].timestamp;
-  await agent.handle('session/prompt', prompt(sessionId, 'two'));
-  const turns = store.load(sessionId).turns;
-  assert.notEqual(firstId, turns[1].toolEvents[0].toolCallId);
-  assert.equal(firstTimestamp, turns[0].toolEvents[0].timestamp);
-  assert.equal(turns[0].modelResponses[0].usageConvention, 'unknown');
-  const toolCallUpdate = updates.find(u => u.params?.update?.sessionUpdate === 'tool_call');
-  assert.equal(toolCallUpdate?.params?.update?.kind, 'execute');
-});
-
-test('ACP initialize returns protocolVersion 1 and miniplayer version 2.0.0', async t => {
-  const { agent } = setup(t);
-  const init = await initialize(agent);
+test('ACP initialize returns protocolVersion 1 and the package version', async t => {
+  const init = await initialize(setup(t).agent);
   assert.equal(init.protocolVersion, 1);
-  assert.equal(init.agentInfo.name, 'miniplayer');
-  assert.equal(init.agentInfo.version, '2.0.0');
+  assert.deepEqual(init.agentInfo, { name: 'miniplayer', version: readPackageVersion() });
 });
 
-test('ACP session passes initial system prompt and triggers compaction on long sessions', async t => {
-  let lastSystemPrompt;
-  const { cwd, store } = setup(t);
-  const agent = new AcpAgent({
-    store,
-    model: 'ollama/test',
-    runtime: {
-      env: { MINIPLAYER_HOME: cwd },
-      loadConfig: async () => ({ compact: { thresholdTokens: 10 } }),
-      loadCatalog: async () => [routed('ollama/test')],
-      generate: async ({ system, prompt: p }) => {
-        if (system) lastSystemPrompt = system;
-        if (typeof p === 'string' && p.includes('"summary"') && p.includes('"notes"')) {
-          return JSON.stringify({ summary: 'Compacted test summary', notes: 'Durable test notes' });
-        }
-        return `reply:${p}`;
-      },
-      random: () => 0,
-    },
-    send: () => {},
-  });
+test('ACP reports text and tool calls as they happen, and an interrupted call as failed on load', async t => {
+  let step = 0;
+  const { cwd, agent, updates, connect } = setup(t, async () => (step++ ? 'done' : { text: 'Looking.', toolCalls: [toolCall('read', { path: 'missing' })], finishReason: 'tool-calls' }));
   await initialize(agent);
   const { sessionId } = await agent.handle('session/new', { cwd, mcpServers: [] });
-  const live = agent.loaded.get(sessionId);
-  assert.ok(live.systemPrompt.includes('You are running in directory:'));
-
-  // Run turns
-  await agent.handle('session/prompt', prompt(sessionId, 'turn 1'));
-  await agent.handle('session/prompt', prompt(sessionId, 'turn 2'));
-  await agent.handle('session/prompt', prompt(sessionId, 'turn 3'));
-
-  // Compaction should have run and live.messages should be compacted
-  const messages = live.messages;
-  assert.ok(messages.some(m => typeof m.content === 'string' && m.content.startsWith('Context summary:')));
+  await agent.handle('session/prompt', prompt(sessionId, 'go'));
+  assert.deepEqual(updates.map(update => [update.sessionUpdate, update.kind ?? update.status ?? update.content.text]),
+    [['agent_message_chunk', 'Looking.'], ['tool_call', 'read'], ['tool_call_update', 'failed'], ['agent_message_chunk', 'done']]);
+  agent.loaded.get(sessionId).transcript.appendMessage({ role: 'assistant', content: [{ type: 'toolCall', id: 'x', name: 'bash', arguments: {} }], stopReason: 'toolUse' });
+  updates.length = 0;
+  const next = connect();
+  await initialize(next);
+  await next.handle('session/load', { cwd, sessionId, mcpServers: [] });
+  assert.deepEqual([updates.at(-1).toolCallId, updates.at(-1).status], ['x', 'failed']);
 });
 
-
-test('a zero cache-write count reported for the turn is recorded on each model response', async t => {
-  const { cwd, store, agent } = setup(t, async ({ onResult, record }) => {
-    onResult?.({ record, cacheWriteInputTokens: 0, usageConvention: 'input-includes-cache',
-      result: { response: { id: 'r1' }, usage: { inputTokens: 3, outputTokens: 2 }, steps: [{ usage: { inputTokens: 3, outputTokens: 2 }, response: { id: 'r1' } }] } });
-    return 'ok';
-  });
-  await initialize(agent);
-  const { sessionId } = await agent.handle('session/new', { cwd, mcpServers: [] });
-  await agent.handle('session/prompt', prompt(sessionId, 'x'));
-  const turn = store.load(sessionId).turns[0];
-  assert.equal(turn.cacheWriteInputTokens, 0);
-  assert.equal(turn.modelResponses[0].cacheWriteInputTokens, 0);
+test('ACP permission and tool options apply, and a bad level fails session/new', async t => {
+  const seen = [];
+  const { cwd, connect } = setup(t, async ({ tools }) => { seen.push(tools.map(tool => tool.name)); return 'ok'; });
+  for (const options of [{ permissions: 'read-only' }, { tools: false }]) {
+    const agent = connect(options);
+    await initialize(agent);
+    const { sessionId } = await agent.handle('session/new', { cwd, mcpServers: [] });
+    await agent.handle('session/prompt', prompt(sessionId, 'x'));
+  }
+  assert.deepEqual(seen, [['read'], []]);
+  const bad = connect({ permissions: 'all' });
+  await initialize(bad);
+  await assert.rejects(bad.handle('session/new', { cwd, mcpServers: [] }), /--permissions must be one of/);
 });
+

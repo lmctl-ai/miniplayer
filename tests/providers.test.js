@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { routed } from './helpers.js';
-import { createModel, generateOneShot, hasProviderCredential } from '../src/providers.js';
+import { createModel, generateStep, hasProviderCredential } from '../src/providers.js';
 
 test('requires the key a route names before creating a model', () => {
   assert.throws(() => createModel(routed('openrouter/vendor/model'), {}, {}), /Missing API key.*OPENROUTER_API_KEY/);
@@ -15,11 +15,11 @@ test('a keyless provider counts as having a credential', () => {
   assert.equal(hasProviderCredential(routed('moonshot/kimi'), { provider: { moonshot: { apiKey: 'config-key' } } }, {}), true);
 });
 
-test('one-shot generation passes a finite AbortSignal to the AI SDK call', async () => {
-  const result = await generateOneShot({
+test('a model step passes a finite AbortSignal to the AI SDK call', async () => {
+  const result = await generateStep({
     record: routed('ollama/qwen2.5:14b'),
     config: {},
-    prompt: 'hello',
+    messages: [{ role: 'user', content: 'hello' }],
     env: { MINIPLAYER_REQUEST_TIMEOUT_MS: '25' },
     generateText: async ({ abortSignal }) => {
       assert.ok(abortSignal instanceof AbortSignal);
@@ -30,46 +30,19 @@ test('one-shot generation passes a finite AbortSignal to the AI SDK call', async
       return { text: 'ok' };
     },
   });
-  assert.equal(result, 'ok');
+  assert.equal(result.text, 'ok');
 });
 
-test('one-shot metadata preserves provider usage convention and Anthropic cache writes', async () => {
-  let metadata;
-  await generateOneShot({
-    record: routed('anthropic/model'),
-    config: {}, env: { ANTHROPIC_API_KEY: 'test-key', MINIPLAYER_REQUEST_TIMEOUT_MS: '1000' },
-    prompt: 'hello',
-    generateText: async () => ({
-      text: 'ok', response: { id: 'anthropic-response' },
-      usage: { inputTokens: 10, outputTokens: 2, totalTokens: 12 },
-      providerMetadata: { anthropic: { cacheCreationInputTokens: 7 } },
-    }),
-    onResult: value => { metadata = value; },
+test('a step sends definitions the SDK cannot run, and never stores OpenAI responses', async () => {
+  const seen = [];
+  const step = (id, extra) => generateStep({
+    record: routed(id), config: {}, env: { OPENAI_API_KEY: 'k', OPENROUTER_API_KEY: 'k' }, messages: [], timeoutMs: 0,
+    generateText: async (options) => { seen.push(options); return { text: 'ok' }; }, ...extra,
   });
-  assert.equal(metadata.usageConvention, 'input-excludes-cache');
-  assert.equal(metadata.cacheWriteInputTokens, 7);
-});
-
-test('OpenRouter Anthropic rows use the compatible input convention', async () => {
-  let metadata;
-  await generateOneShot({
-    record: routed('openrouter/anthropic/claude'),
-    config: {}, env: { OPENROUTER_API_KEY: 'test-key', MINIPLAYER_REQUEST_TIMEOUT_MS: '1000' },
-    prompt: 'hello', generateText: async () => ({ text: 'ok', usage: { inputTokens: 2 } }),
-    onResult: value => { metadata = value; },
-  });
-  assert.equal(metadata.usageConvention, 'input-includes-cache');
-});
-
-test('direct OpenAI and DeepSeek calls report zero cache writes; routed or unknown ones stay unreported', async () => {
-  const run = async (record, env) => {
-    let metadata;
-    await generateOneShot({ record, config: {}, env: { ...env, MINIPLAYER_REQUEST_TIMEOUT_MS: '1000' }, prompt: 'hello',
-      generateText: async () => ({ text: 'ok', usage: { inputTokens: 2 } }), onResult: value => { metadata = value; } });
-    return metadata.cacheWriteInputTokens;
-  };
-  assert.equal(await run(routed('deepseek/deepseek-flash'), { DEEPSEEK_API_KEY: 'k' }), 0);
-  assert.equal(await run(routed('openai/gpt-6'), { OPENAI_API_KEY: 'k' }), 0);
-  assert.equal(await run(routed('anthropic/m'), { ANTHROPIC_API_KEY: 'k' }), undefined);
-  assert.equal(await run(routed('openrouter/openai/gpt-6'), { OPENROUTER_API_KEY: 'k' }), undefined);
+  await step('openai/gpt-6', { tools: [{ name: 'read', description: 'd', parameters: { type: 'object', properties: {} }, execute() {} }] });
+  await step('openrouter/openai/gpt-6');
+  assert.deepEqual(Object.keys(seen[0].tools), ['read']);
+  assert.equal(seen[0].tools.read.execute, undefined);
+  assert.deepEqual(seen[0].providerOptions, { openai: { store: false } });
+  assert.equal('tools' in seen[1] || 'providerOptions' in seen[1] || 'system' in seen[1], false);
 });

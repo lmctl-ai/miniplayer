@@ -2,25 +2,11 @@ import { createAnthropic } from '@ai-sdk/anthropic';
 import { createGoogleGenerativeAI } from '@ai-sdk/google';
 import { createOpenAI } from '@ai-sdk/openai';
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
-import { generateText, jsonSchema, stepCountIs, tool } from 'ai';
+import { generateText, jsonSchema, tool } from 'ai';
 
 import { MiniplayerError } from './errors.js';
 import { resolveRequestTimeoutMs } from './config.js';
 import { generateMock, isMockRecord } from './mock.js';
-import { createExternalTools } from './external-tools.js';
-
-function usageConvention(record) {
-  if (!record?.miniplayer) return 'unknown';
-  return record.miniplayer.sdk === 'anthropic' ? 'input-excludes-cache' : 'input-includes-cache';
-}
-
-// Direct APIs that bill no separate cache-write bucket (caching is automatic and writes are free).
-const NO_CACHE_WRITE_PROVIDERS = new Set(['openai', 'deepseek']);
-function cacheWriteTokens(record, providerMetadata) {
-  const native = providerMetadata?.anthropic?.cacheCreationInputTokens;
-  if (Number.isFinite(native)) return { cacheWriteInputTokens: native };
-  return NO_CACHE_WRITE_PROVIDERS.has(record?.miniplayer?.provider) ? { cacheWriteInputTokens: 0 } : {};
-}
 
 // ---- catalog routes (lmprice's `miniplayer` column) --------------------------------------------
 // A record carrying `miniplayer: {id, provider, model, sdk, base_url, key_env}` is routed from that
@@ -199,23 +185,14 @@ export function createModel(record, config = {}, env = process.env) {
   return route.create(options)(route.modelId);
 }
 
-export async function generateOneShot({
-  record,
-  config,
-  prompt,
-  messages,
-  system,
-  signal,
-  timeoutMs,
-  cwd,
-  tools,
-  onToolEvent,
-  env = process.env,
-  generateText: callGenerateText = generateText,
-  onResult,
-  warn,
+/**
+ * One model step. Returns the AI SDK result, or a value of the same shape from a mock. `tools` are definitions
+ * without a way to run them: the agent loop validates and executes every call itself.
+ */
+export async function generateStep({
+  record, config, env = process.env, prompt, messages, system, tools = [], signal, timeoutMs, generateText: callGenerateText = generateText,
 }) {
-  if (isMockRecord(record)) return generateMock({ record, prompt, signal, onResult });
+  if (isMockRecord(record)) return generateMock({ record, prompt, messages, system, signal });
   const deadline = timeoutMs ?? resolveRequestTimeoutMs(config, env);
   const signals = [signal, deadline > 0 ? AbortSignal.timeout(deadline) : undefined].filter(Boolean);
   const controller = new AbortController();
@@ -227,46 +204,17 @@ export async function generateOneShot({
   });
   try {
     controller.signal.throwIfAborted();
-    const model = createModel(record, config, env);
-    const toolSet = tools !== undefined ? tools : Object.fromEntries(createExternalTools(config?.tools).map((definition) => [definition.name, tool({
-      description: definition.description,
-      inputSchema: jsonSchema(definition.parameters),
-      execute: async (input, { toolCallId }) => {
-        const event = { toolName: definition.name, toolCallId, input };
-        onToolEvent?.({ type: 'tool_call', ...event });
-        const { content: [{ text }], isError } = await definition.execute(input, { cwd, env, signal: controller.signal });
-        onToolEvent?.({ type: 'tool_result', ...event, result: text, status: isError ? 'failed' : 'completed' });
-        return text;
-      },
-    })]));
-    const hasTools = Boolean(toolSet && Object.keys(toolSet).length > 0);
-    if (hasTools && record?.capabilities?.supports_function_calling === false) {
-      const modelName = record.vendor_model_id || record.source_model_id || record.record_id;
-      const msg = `model "${modelName}" does not support tool calling in catalog metadata; configured tools may fail`;
-      if (warn) warn(msg);
-      else try { process.stderr.write(`warning: ${msg}\n`); } catch {}
-    }
     const result = await callGenerateText({
-      model, ...(messages !== undefined ? { messages } : { prompt }),
+      model: createModel(record, config, env),
+      messages,
       ...(system !== undefined ? { system } : {}),
+      ...(tools.length ? { tools: Object.fromEntries(tools.map(({ name, description, parameters }) => [name, tool({ description, inputSchema: jsonSchema(parameters) })])) } : {}),
+      // Without stored responses the SDK sends full items and encrypted reasoning, which never expire.
+      ...(record.miniplayer.sdk === 'openai' ? { providerOptions: { openai: { store: false } } } : {}),
       abortSignal: controller.signal,
-      ...(hasTools ? { tools: toolSet, stopWhen: stepCountIs(32), maxRetries: 0,
-        onStepFinish: step => onToolEvent?.({ type: 'step_finish', step, record,
-          usageConvention: usageConvention(record),
-          ...(Number.isFinite(step?.providerMetadata?.anthropic?.cacheCreationInputTokens)
-            ? { cacheWriteInputTokens: step.providerMetadata.anthropic.cacheCreationInputTokens } : {}) }) } : {}),
     });
-    if (hasTools) {
-      const lastStep = result.steps?.at(-1);
-      if (lastStep?.toolCalls?.length) {
-        throw new MiniplayerError('Tool-call step limit reached before the model produced a final answer');
-      }
-    }
-    onResult?.({ result, record, usageConvention: usageConvention(record),
-      ...(Array.isArray(result.response?.messages) ? { messages: result.response.messages } : {}),
-      ...cacheWriteTokens(record, result.providerMetadata) });
     // Explicit cancellation is never a successful result, even if a backend ignored it.
     signal?.throwIfAborted();
-    return result.text;
+    return result;
   } finally { for (const remove of listeners) remove(); }
 }

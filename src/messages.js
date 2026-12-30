@@ -94,7 +94,40 @@ function entryMessage(entry) {
   return null;
 }
 
-/** What the model may see of a path: the latest compaction, the entries it kept, and everything after it. */
+/** The prompt and tools in force at the end of a path, folding every system message since the last compaction. */
+export function currentSystem(path) {
+  const at = path.findLastIndex((entry) => entry.type === 'compaction' && entry.systemMessage);
+  const messages = [...(at < 0 ? [] : [path[at].systemMessage]), ...path.slice(at + 1).map((entry) => entry.message).filter((message) => message?.role === 'system')];
+  const system = { content: '', sections: {}, tools: [] };
+  for (const message of messages) {
+    system.content = contentText(message.content) || system.content;
+    for (const [name, value] of Object.entries(message.sections ?? {})) {
+      if (value === null) delete system.sections[name];
+      else system.sections[name] = value;
+    }
+    const replaced = [...(message.toolsRemoved ?? []), ...(message.toolsAdded ?? [])].map((tool) => tool.name);
+    system.tools = [...system.tools.filter((tool) => !replaced.includes(tool.name)), ...(message.toolsAdded ?? [])];
+  }
+  return system;
+}
+
+/** The system message that turns `current` into `wanted`, or null when nothing changed. */
+export function systemPatch(current, wanted) {
+  const sections = {};
+  for (const name of Object.keys(current.sections)) if (wanted.sections[name] === undefined) sections[name] = null;
+  for (const [name, value] of Object.entries(wanted.sections)) if (current.sections[name] !== value) sections[name] = value;
+  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  const toolsAdded = wanted.tools.filter((tool) => !current.tools.some((known) => same(known, tool)));
+  const toolsRemoved = current.tools.filter((tool) => !wanted.tools.some(({ name }) => name === tool.name)).map(({ name }) => ({ name }));
+  const content = wanted.content && wanted.content !== current.content ? wanted.content : '';
+  if (!content && !Object.keys(sections).length && !toolsAdded.length && !toolsRemoved.length) return null;
+  return {
+    role: 'system', content, ...(Object.keys(sections).length ? { sections } : {}),
+    ...(toolsAdded.length ? { toolsAdded } : {}), ...(toolsRemoved.length ? { toolsRemoved } : {}),
+  };
+}
+
+/** What the model may see of a path: the latest compaction, the entries it kept (`kept`), and everything after it. */
 export function contextEntries(path) {
   const at = path.findLastIndex((entry) => entry.type === 'compaction');
   const from = at < 0 ? -1 : path.findIndex((entry) => entry.id === path[at].firstKeptEntryId);
@@ -105,7 +138,7 @@ export function contextEntries(path) {
   return selected.flatMap((entry) => {
     const message = entryMessage(entry);
     if (!message || edits.get(entry.id) === null) return [];
-    return [{ id: entry.id, message: edits.has(entry.id) ? { ...message, content: edits.get(entry.id).content } : message }];
+    return [{ id: entry.id, ...(kept.includes(entry) ? { kept: true } : {}), message: edits.has(entry.id) ? { ...message, content: edits.get(entry.id).content } : message }];
   });
 }
 

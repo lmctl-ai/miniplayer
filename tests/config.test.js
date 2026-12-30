@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict';
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 
 import { DEFAULT_REQUEST_TIMEOUT_MS, loadConfig, resolveRequestTimeoutMs } from '../src/config.js';
+import { tempDir } from './helpers.js';
 
 const fixture = (name) => fileURLToPath(new URL(`./fixtures/${name}`, import.meta.url));
 
@@ -102,3 +105,13 @@ test('tools validation enforces strings or tool objects', async () => {
 });
 
 
+
+test('maxSteps and contextWindow are validated', async (t) => {
+  const path = join(tempDir(t), 'c.json');
+  const load = (config) => { writeFileSync(path, JSON.stringify(config)); return loadConfig(path); };
+  const good = { maxSteps: 5, contextWindow: { 'ollama/x': 8192 } };
+  assert.deepEqual(await load(good), good);
+  for (const [config, message] of [[{ maxSteps: 0 }, /"maxSteps"/], [{ contextWindow: 5 }, /"contextWindow"/], [{ contextWindow: { a: '5' } }, /"contextWindow"/]]) {
+    await assert.rejects(load(config), message);
+  }
+});

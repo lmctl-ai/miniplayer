@@ -1,5 +1,5 @@
 import { MiniplayerError } from './errors.js';
-import { generateOneShot, hasProviderCredential } from './providers.js';
+import { hasProviderCredential } from './providers.js';
 import { resolveCallableModel } from './selector.js';
 import { resolveSelectionSource, shuffled } from './selection.js';
 
@@ -128,61 +128,10 @@ export function isFailoverError(error) {
   });
 }
 
-export async function generateFromSelection({
-  explicitSelector,
-  config = {},
-  records,
-  prompt,
-  messages,
-  system,
-  signal,
-  timeoutMs,
-  env = process.env,
-  random = Math.random,
-  generate = generateOneShot,
-  debug,
-  warn,
-  onResult,
-  cwd,
-  tools,
-  onToolEvent,
-}) {
+/** Call `generate({ record })` for the first candidate that answers. Only rate limits and lost connections move on. */
+export async function generateFromSelection({ plan, generate, signal, debug, warn }) {
   signal?.throwIfAborted();
-  let toolStarted = false;
-  const observeTool = event => {
-    if (event?.type === 'started' || event?.type === 'tool_call' || event?.type === 'tool_result' || event?.phase === 'started' || event?.tool) toolStarted = true;
-    onToolEvent?.(event);
-  };
-  const input = { config, prompt, env,
-    ...(messages !== undefined ? { messages } : {}),
-    ...(system !== undefined ? { system } : {}),
-    ...(signal !== undefined ? { signal } : {}),
-    ...(timeoutMs !== undefined ? { timeoutMs } : {}),
-    ...(onResult !== undefined ? { onResult } : {}),
-    ...(cwd !== undefined ? { cwd } : {}),
-    ...(tools !== undefined ? { tools } : {}),
-    ...(warn !== undefined ? { warn } : {}),
-    ...(onToolEvent !== undefined || cwd !== undefined ? { onToolEvent: observeTool } : {}),
-  };
-  const plan = createExecutionPlan({ explicitSelector, config, records, env, random });
-
-  const willUseTools = (tools !== undefined && tools && Object.keys(tools).length > 0)
-    || (tools === undefined && Array.isArray(config?.tools) && config.tools.length > 0);
-  const warnedModels = new Set();
-  const checkToolSupport = (rec) => {
-    if (willUseTools && rec?.capabilities?.supports_function_calling === false) {
-      const name = rec.vendor_model_id || rec.source_model_id || rec.record_id;
-      if (!warnedModels.has(name)) {
-        warnedModels.add(name);
-        warn?.(`model "${name}" does not support tool calling in catalog metadata; configured tools may fail`);
-      }
-    }
-  };
-
-  if (!plan.pool) {
-    checkToolSupport(plan.candidates[0].record);
-    return generate({ ...input, record: plan.candidates[0].record });
-  }
+  if (!plan.pool) return generate(plan.candidates[0]);
 
   if (plan.source === 'config-pool' && plan.skipped.length > 0) {
     warn?.(`config pool skipped: ${describeCandidates(plan.skipped)}`);
@@ -197,11 +146,10 @@ export async function generateFromSelection({
     try {
       signal?.throwIfAborted();
       debug?.(`trying pool model "${candidate.selector}"`);
-      checkToolSupport(candidate.record);
-      return await generate({ ...input, record: candidate.record });
+      return await generate(candidate);
     } catch (error) {
       signal?.throwIfAborted();
-      if (toolStarted || !isFailoverError(error)) throw error;
+      if (!isFailoverError(error)) throw error;
       failedOver.push(candidate);
       debug?.(`pool model "${candidate.selector}" hit a failover error; trying next model`);
     }

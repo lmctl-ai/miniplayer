@@ -2,16 +2,12 @@ import { createInterface } from 'node:readline';
 import { readFile } from 'node:fs/promises';
 
 import { serveAcp } from './acp.js';
+import { Agent, isMockId } from './agent-loop.js';
 import { loadCatalog, listChatModels, modelListId } from './catalog.js';
 import { buildClassificationPrompt, parseClassificationOutput } from './classifier.js';
 import { loadConfig } from './config.js';
 import { MiniplayerError } from './errors.js';
-import { generateOneShot, knownProviderRoutes } from './providers.js';
-import { generateMock, isMockRecord, mockRecord } from './mock.js';
-import { generateFromSelection } from './pool.js';
-import { buildInitialSystemPrompt } from './prompt-builder.js';
-import { compactSessionContext } from './compaction.js';
-import { assistantMessage, contextEntries, failedAssistantMessage, modelRef, toModelMessages } from './messages.js';
+import { generateStep, knownProviderRoutes } from './providers.js';
 import { Transcript, listSessions, sessionsDirectory } from './transcript.js';
 import { resolveVersionDisplay } from './version.js';
 
@@ -19,10 +15,10 @@ export const WRAP_UP_PROMPT =
   "Before exiting: if this session produced durable knowledge (decisions, conventions, pitfalls, state of work), update durable-memory/ (add or edit a note file and keep durable-memory/index.md as a one-line-per-note table of contents; update AGENTS.md only if a standing instruction changed). If nothing durable, reply 'nothing to update'.";
 
 export const HELP = `Usage:
-  miniplayer [chat] [-m|--model <selector>] [--wrapup|--no-wrapup]
-  miniplayer acp [-m|--model <selector>]
-  miniplayer run [-m|--model <selector>] [--wrapup|--no-wrapup] [--session new|<id>] [--json] [prompt]
-  miniplayer classify -m <selector> [--file <path>]
+  miniplayer [chat] [-m|--model <id>] [--session <id>] [--no-tools] [--permissions <level>] [--wrapup|--no-wrapup]
+  miniplayer acp [-m|--model <id>] [--no-tools] [--permissions <level>]
+  miniplayer run [-m|--model <id>] [--wrapup|--no-wrapup] [--session new|<id>] [--json] [prompt]
+  miniplayer classify [-m|--model <id>] [--file <path>]
   miniplayer models [--routed] [--source openrouter|litellm] [--provider <name>] [--max-input-price <number>] [--json]
   miniplayer providers [--json]
   miniplayer sessions [--json]
@@ -30,18 +26,15 @@ export const HELP = `Usage:
   miniplayer --help
 
 Prompts and classification input default to stdin. Without -m, a configured or built-in pool is used.
-Zero config: export the provider's key (miniplayer providers shows which) and run -m <provider>/<model>.
-Tools are configured via ~/.config/miniplayer/config.json ("tools" array).
+A model id is always <provider>/<model>. Export the provider's key; "miniplayer providers" shows which one.
+chat and acp can read, edit and write files and run commands. Permission levels: read-only, workspace, full (default).
+chat, acp and run also take --system <text> or --system-file <path>, which replaces the whole system prompt.
 `;
 
-export function formatToolTrace(event) {
-  const name = event?.toolName || event?.name || 'tool';
-  const args = Array.isArray(event?.input?.args) ? event.input.args : [];
-  const rendered = args.map(a => {
-    const s = String(a);
-    return s.length > 40 ? `${s.slice(0, 37)}...` : s;
-  }).join(' ');
-  return `[tool] ${name}${rendered ? ` ${rendered}` : ''}\n`;
+export function formatToolTrace({ toolName, input }) {
+  const args = Array.isArray(input?.args) ? input.args : [input?.command ?? input?.path].filter((value) => value !== undefined);
+  const rendered = args.map((arg) => String(arg).replace(/\s+/g, ' ')).map((arg) => (arg.length > 80 ? `${arg.slice(0, 77)}...` : arg)).join(' ');
+  return `[tool] ${toolName}${rendered ? ` ${rendered}` : ''}\n`;
 }
 
 function takeOption(args, index, name) {
@@ -58,7 +51,6 @@ function parseRunArgs(args) {
   let file;
   let system;
   let systemFile;
-  let compact = false;
   let session;
   let json = false;
   const prompt = [];
@@ -84,8 +76,6 @@ function parseRunArgs(args) {
       index += 1;
     } else if (arg === '--json') {
       json = true;
-    } else if (arg === '--compact') {
-      compact = true;
     } else if (arg === '--wrapup') {
       wrapUp = true;
     } else if (arg === '--no-wrapup') {
@@ -96,7 +86,7 @@ function parseRunArgs(args) {
       prompt.push(arg);
     }
   }
-  return { model, wrapUp, file, system, systemFile, compact, session, json, prompt: prompt.join(' ') };
+  return { model, wrapUp, file, system, systemFile, session, json, prompt: prompt.join(' ') };
 }
 
 function parseChatArgs(args) {
@@ -105,11 +95,22 @@ function parseChatArgs(args) {
   let system;
   let systemFile;
   let contextFiles;
+  let session;
+  let permissions;
+  let tools;
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index];
     if (arg === '-m' || arg === '--model') {
       model = takeOption(args, index, arg);
       index += 1;
+    } else if (arg === '--session') {
+      session = takeOption(args, index, arg);
+      index += 1;
+    } else if (arg === '--permissions') {
+      permissions = takeOption(args, index, arg);
+      index += 1;
+    } else if (arg === '--no-tools') {
+      tools = false;
     } else if (arg === '--system') {
       system = takeOption(args, index, arg);
       index += 1;
@@ -128,7 +129,7 @@ function parseChatArgs(args) {
       throw new MiniplayerError(`Unknown option for chat: ${arg}`);
     }
   }
-  return { model, wrapUp, system, systemFile, contextFiles };
+  return { model, wrapUp, system, systemFile, contextFiles, session, permissions, tools };
 }
 
 function parseModelsArgs(args) {
@@ -219,6 +220,43 @@ export function formatModelTable(records) {
   return `${rows.map((row) => row.map(formatCell).join('\t')).join('\n')}\n`;
 }
 
+async function readSystem({ system, systemFile }) {
+  if (system) return system;
+  if (!systemFile) return undefined;
+  try {
+    return await readFile(systemFile, 'utf8');
+  } catch (error) {
+    throw new MiniplayerError(`Unable to read system prompt file ${systemFile}: ${error.message}`);
+  }
+}
+
+function openTranscript(session, runtime) {
+  const cwd = process.cwd();
+  if (session === undefined) return Transcript.create({ cwd });
+  const directory = sessionsDirectory(runtime.env);
+  return session === 'new' ? Transcript.create({ directory, cwd }) : Transcript.open({ directory, id: session, cwd });
+}
+
+/** Mock models need neither a config nor a catalog. */
+async function createAgent(options, transcript, runtime, extra = {}) {
+  const mock = isMockId(options.model ?? transcript.lastModel);
+  return new Agent({
+    runtime, transcript, selector: options.model, system: await readSystem(options),
+    config: mock ? {} : (await runtime.loadConfig(undefined, runtime.env) ?? {}),
+    loadRecords: mock ? async () => [] : () => runtime.loadCatalog(),
+    ...extra,
+  }).prepare();
+}
+
+async function wrapUp(agent, io, onEvent) {
+  try {
+    const reply = await agent.turn(WRAP_UP_PROMPT, { onEvent });
+    if (reply) io.stdout.write(reply.endsWith('\n') ? reply : `${reply}\n`);
+  } catch (error) {
+    io.stderr.write(`wrap-up error: ${error.message}\n`);
+  }
+}
+
 async function runCommand(args, io, runtime, preloadedPrompt) {
   const options = parseRunArgs(args);
   let rawPrompt;
@@ -233,160 +271,32 @@ async function runCommand(args, io, runtime, preloadedPrompt) {
   }
   const prompt = requireText(rawPrompt, 'Prompt');
   if (options.json && !options.session) throw new MiniplayerError('--json requires --session');
-  const mock = mockRecord(options.model);
-  if (options.session && mock) throw new MiniplayerError('--session does not support mock models');
-  if (typeof options.model === 'string' && options.model.startsWith('mock/') && !mock) {
-    throw new MiniplayerError(`Unknown mock model "${options.model.slice('mock/'.length)}"`);
-  }
 
-  const config = isMockRecord(mock) ? {} : (await runtime.loadConfig(undefined, runtime.env) ?? {});
-  const shouldWrapUp = options.wrapUp === true;
-
-  let systemPrompt;
-  if (options.system) {
-    systemPrompt = options.system;
-  } else if (options.systemFile) {
-    try {
-      systemPrompt = await readFile(options.systemFile, 'utf8');
-    } catch (err) {
-      throw new MiniplayerError(`Unable to read system prompt file ${options.systemFile}: ${err.message}`);
-    }
-  }
-
-  if (isMockRecord(mock)) {
-    const text = await generateMock({ record: mock, prompt });
-    io.stdout.write(text);
-    if (shouldWrapUp) {
-      try {
-        const wrapUpText = await generateMock({ record: mock, prompt: WRAP_UP_PROMPT });
-        if (wrapUpText) io.stdout.write(wrapUpText.endsWith('\n') ? wrapUpText : `${wrapUpText}\n`);
-      } catch (wrapErr) {
-        io.stderr.write(`wrap-up error: ${wrapErr.message}\n`);
-      }
-    }
-    return 0;
-  }
-
-  const records = await runtime.loadCatalog();
-
-  let transcript;
-  if (options.session) {
-    const directory = sessionsDirectory(runtime.env);
-    transcript = options.session === 'new'
-      ? Transcript.create({ directory, cwd: process.cwd() })
-      : Transcript.open({ directory, id: options.session, cwd: process.cwd() });
-  }
-  const release = await transcript?.lock();
-  let text;
-  try {
-    const startedAt = Date.now();
-    let used;
-    transcript?.appendMessage({ role: 'user', content: [{ type: 'text', text: prompt }] });
-    const call = {
-      // Without -m, a resumed session stays on the model it last used.
-      explicitSelector: options.model ?? transcript?.entries.filter((entry) => entry.type === 'model_change').map((entry) => `${entry.provider}/${entry.modelId}`).at(-1),
-      config, records, prompt, system: systemPrompt,
-      tools: {}, // pure run: NO tools
-      env: runtime.env, random: runtime.random, debug: runtime.debug, warn: runtime.warn, cwd: process.cwd(),
-      generate: async (input) => {
-        used = { record: input.record };
-        const messages = transcript && toModelMessages(contextEntries(transcript.activePath()).map((item) => item.message), { record: input.record, tools: false });
-        return runtime.generate({ ...input, ...(messages ? { messages } : {}), onResult: (value) => { used.result = value.result; } });
-      },
-    };
-    try {
-      text = await generateFromSelection(call);
-    } catch (error) {
-      if (transcript && used) transcript.appendMessage(failedAssistantMessage(used.record, { message: error.message }));
-      throw error;
-    }
-    if (transcript) {
-      const { provider, model } = modelRef(used.record);
-      const last = transcript.entries.filter((entry) => entry.type === 'model_change').at(-1);
-      if (last?.provider !== provider || last?.modelId !== model) transcript.append('model_change', { provider, modelId: model });
-      transcript.appendMessage(assistantMessage({ ...used.result, text }, used.record, startedAt));
-    }
-  } finally { release?.(); }
+  const transcript = openTranscript(options.session, runtime);
+  const agent = await createAgent(options, transcript, runtime, { bare: true });
+  const text = await agent.turn(prompt);
   if (options.json) io.stdout.write(`${JSON.stringify({ sessionId: transcript.id, text })}\n`);
   else io.stdout.write(text);
-  if (transcript && !options.json) io.stderr.write(`session: ${transcript.id}\n`);
-
-  if (shouldWrapUp) {
-    try {
-      const wrapUpReply = await generateFromSelection({
-        explicitSelector: options.model,
-        config,
-        records,
-        prompt: WRAP_UP_PROMPT,
-        messages: [
-          { role: 'user', content: prompt },
-          { role: 'assistant', content: text },
-          { role: 'user', content: WRAP_UP_PROMPT },
-        ],
-        system: systemPrompt,
-        tools: {},
-        cwd: process.cwd(),
-        env: runtime.env,
-        random: runtime.random,
-        generate: runtime.generate,
-        debug: runtime.debug,
-        warn: runtime.warn,
-      });
-      if (wrapUpReply) {
-        io.stdout.write(wrapUpReply.endsWith('\n') ? wrapUpReply : `${wrapUpReply}\n`);
-      }
-    } catch (wrapErr) {
-      io.stderr.write(`wrap-up error: ${wrapErr.message}\n`);
-    }
-  }
-
+  if (options.session && !options.json) io.stderr.write(`session: ${transcript.id}\n`);
+  if (options.wrapUp) await wrapUp(agent, io);
   return 0;
 }
 
 async function chatCommand(args, io, runtime) {
   const options = parseChatArgs(args);
-  const mock = mockRecord(options.model);
-  if (typeof options.model === 'string' && options.model.startsWith('mock/') && !mock) {
-    throw new MiniplayerError(`Unknown mock model "${options.model.slice('mock/'.length)}"`);
-  }
+  const transcript = openTranscript(options.session ?? 'new', runtime);
+  runtime.info = (message) => io.stderr.write(`${message}\n`);
+  const agent = await createAgent(options, transcript, runtime, {
+    // Nobody is timing an interactive turn; Ctrl-C ends it.
+    timeoutMs: 0, contextFiles: options.contextFiles, permissions: options.permissions, tools: options.tools,
+  });
+  const onEvent = (event) => {
+    if (event.type === 'tool_call') io.stderr.write(formatToolTrace(event));
+    if (event.type === 'text') io.stdout.write(event.text.endsWith('\n') ? event.text : `${event.text}\n`);
+  };
 
-  let config = {};
-  try {
-    config = (await runtime.loadConfig(undefined, runtime.env)) ?? {};
-  } catch (err) {
-    if (!isMockRecord(mock)) throw err;
-  }
-  const records = mock ? [] : await runtime.loadCatalog();
-  let systemPrompt;
-  if (options.system) {
-    systemPrompt = options.system;
-  } else if (options.systemFile) {
-    try {
-      systemPrompt = await readFile(options.systemFile, 'utf8');
-    } catch (err) {
-      throw new MiniplayerError(`Unable to read system prompt file ${options.systemFile}: ${err.message}`);
-    }
-  } else {
-    const includeContextFiles = options.contextFiles !== undefined
-      ? options.contextFiles
-      : (config.contextFiles !== false);
-    systemPrompt = await buildInitialSystemPrompt({
-      cwd: process.cwd(),
-      toolsConfig: config?.tools,
-      includeContextFiles,
-      env: runtime.env,
-      stderr: io.stderr,
-      warn: runtime.warn,
-    });
-  }
-
-  const shouldWrapUp = options.wrapUp !== undefined ? options.wrapUp : (config.wrapUp !== false);
-
-  const messages = [];
-  let lastUsage = null;
   let currentController = null;
-  let selectedRecord = isMockRecord(mock) ? mock : null;
-
+  let used = false;
   const hasTTYOutput = Boolean(io.stdin?.isTTY && typeof io.stdout?.on === 'function');
   const rl = createInterface({
     input: io.stdin,
@@ -394,7 +304,6 @@ async function chatCommand(args, io, runtime) {
     prompt: '> ',
     terminal: hasTTYOutput,
   });
-
   const promptUser = () => {
     if (io.stdin?.isTTY) {
       if (hasTTYOutput) rl.prompt();
@@ -403,196 +312,57 @@ async function chatCommand(args, io, runtime) {
   };
 
   const onSigInt = () => {
-    if (currentController) {
-      currentController.abort();
-    } else {
-      rl.close();
-    }
+    if (currentController) currentController.abort();
+    else rl.close();
   };
-  if (hasTTYOutput) {
-    rl.on('SIGINT', onSigInt);
-  } else {
-    process.on('SIGINT', onSigInt);
-  }
+  // A terminated session still stops its tools and records the turn as aborted.
+  let terminated = false;
+  const onTerminate = () => { terminated = true; currentController?.abort(); rl.close(); };
+  const interruptSource = hasTTYOutput ? rl : process;
+  interruptSource.on('SIGINT', onSigInt);
+  for (const name of ['SIGTERM', 'SIGHUP']) process.on(name, onTerminate);
 
-  const runCompaction = async (msgList, customConfig = config) => {
-    return compactSessionContext({
-      messages: msgList,
-      record: selectedRecord,
-      config: customConfig,
-      cwd: process.cwd(),
-      env: runtime.env,
-      generate: async ({ prompt, signal }) => {
-        if (isMockRecord(mock)) {
-          return generateMock({ record: mock, prompt, signal });
-        }
-        return generateFromSelection({
-          explicitSelector: options.model,
-          config,
-          records,
-          prompt,
-          system: undefined,
-          signal,
-          timeoutMs: 0,
-          cwd: process.cwd(),
-          env: runtime.env,
-          random: runtime.random,
-          generate: runtime.generate,
-          debug: runtime.debug,
-          warn: runtime.warn,
-          tools: {}, // NO tools for compaction
-        });
-      },
-      stderr: io.stderr,
-      warn: runtime.warn,
-      lastUsage,
-    });
+  const interruptible = async (work) => {
+    currentController = new AbortController();
+    try {
+      return await work(currentController.signal);
+    } catch (error) {
+      io.stderr.write(currentController.signal.aborted ? 'turn cancelled\n' : `error: ${error.message}\n`);
+      return undefined;
+    } finally { currentController = null; }
   };
 
   try {
     promptUser();
     for await (const rawLine of rl) {
       const line = rawLine.trim();
-      if (!line) {
-        promptUser();
-        continue;
-      }
-      if (line === '/exit') {
-        break;
-      }
+      if (terminated || line === '/exit') break;
       if (line === '/help') {
         io.stdout.write(
-          'Commands:\n' +
-          '  /exit     Exit the session (runs wrap-up)\n' +
-          '  /compact  Compact conversation history\n' +
-          '  /help     Show this help\n'
+          'Commands:\n'
+          + '  /exit     Exit the session\n'
+          + '  /compact  Compact conversation history\n'
+          + '  /help     Show this help\n',
         );
-        promptUser();
-        continue;
+      } else if (line === '/compact') {
+        if (await interruptible((signal) => agent.compactNow({ signal })) === false) io.stderr.write('nothing to compact\n');
+      } else if (line) {
+        used = true;
+        await interruptible((signal) => agent.turn(line, { signal, onEvent }));
       }
-      if (line === '/compact') {
-        const compactRes = await runCompaction(messages, { compact: { thresholdTokens: 0 } });
-        if (compactRes.compacted) {
-          messages.length = 0;
-          messages.push(...compactRes.messages);
-        }
-        promptUser();
-        continue;
-      }
-
-      // Check compaction before request
-      let candidateMessages = [...messages, { role: 'user', content: line }];
-      const compactRes = await runCompaction(candidateMessages);
-      if (compactRes.compacted) {
-        candidateMessages = compactRes.messages;
-        messages.length = 0;
-        messages.push(...compactRes.messages.slice(0, -1));
-      }
-
-      currentController = new AbortController();
-      let reply;
-      let providerResult;
-
-      try {
-        if (isMockRecord(mock)) {
-          reply = await generateMock({
-            record: mock,
-            prompt: line,
-            signal: currentController.signal,
-            onResult: (val) => { providerResult = val; },
-          });
-        } else {
-          reply = await generateFromSelection({
-            explicitSelector: options.model,
-            config,
-            records,
-            prompt: line,
-            messages: candidateMessages,
-            system: systemPrompt,
-            signal: currentController.signal,
-            timeoutMs: 0,
-            cwd: process.cwd(),
-            env: runtime.env,
-            random: runtime.random,
-            generate: runtime.generate,
-            debug: runtime.debug,
-            warn: runtime.warn,
-            onToolEvent: (event) => {
-              if (event?.type === 'tool_call') {
-                io.stderr.write(formatToolTrace(event));
-              }
-            },
-            onResult: (val) => { providerResult = val; },
-          });
-        }
-
-        io.stdout.write(reply.endsWith('\n') ? reply : `${reply}\n`);
-        messages.push({ role: 'user', content: line });
-        if (Array.isArray(providerResult?.messages) && providerResult.messages.length) {
-          messages.push(...providerResult.messages);
-        } else {
-          messages.push({ role: 'assistant', content: reply });
-        }
-        if (providerResult?.record) {
-          selectedRecord = providerResult.record;
-        }
-        lastUsage = providerResult?.result?.usage;
-      } catch (turnErr) {
-        if (currentController.signal.aborted) {
-          io.stderr.write('turn cancelled\n');
-        } else {
-          io.stderr.write(`error: ${turnErr.message}\n`);
-        }
-      } finally {
-        currentController = null;
-      }
-
       promptUser();
     }
   } finally {
-    if (hasTTYOutput) {
-      rl.removeListener('SIGINT', onSigInt);
-    } else {
-      process.removeListener('SIGINT', onSigInt);
-    }
+    interruptSource.removeListener('SIGINT', onSigInt);
+    for (const name of ['SIGTERM', 'SIGHUP']) process.removeListener(name, onTerminate);
     rl.close();
   }
 
-  // Wrap-up turn on exit or EOF
-  if (shouldWrapUp && messages.length > 0) {
-    try {
-      let wrapUpReply;
-      if (isMockRecord(mock)) {
-        wrapUpReply = await generateMock({ record: mock, prompt: WRAP_UP_PROMPT });
-      } else {
-        wrapUpReply = await generateFromSelection({
-          explicitSelector: options.model,
-          config,
-          records,
-          prompt: WRAP_UP_PROMPT,
-          messages: [...messages, { role: 'user', content: WRAP_UP_PROMPT }],
-          system: systemPrompt,
-          cwd: process.cwd(),
-          env: runtime.env,
-          random: runtime.random,
-          generate: runtime.generate,
-          debug: runtime.debug,
-          warn: runtime.warn,
-          onToolEvent: (event) => {
-            if (event?.type === 'tool_call') {
-              io.stderr.write(formatToolTrace(event));
-            }
-          },
-        });
-      }
-      if (wrapUpReply) {
-        io.stdout.write(wrapUpReply.endsWith('\n') ? wrapUpReply : `${wrapUpReply}\n`);
-      }
-    } catch (wrapErr) {
-      io.stderr.write(`wrap-up error: ${wrapErr.message}\n`);
-    }
+  if (terminated) return 143;
+  if (used && (options.wrapUp ?? agent.config.wrapUp !== false)) {
+    await wrapUp(agent, io, (event) => { if (event.type === 'tool_call') onEvent(event); });
   }
-
+  if (used) io.stderr.write(`session: ${transcript.id}\n`);
   return 0;
 }
 
@@ -673,7 +443,6 @@ function sessionsCommand(args, io, runtime) {
 
 async function classifyCommand(args, io, runtime) {
   const options = parseClassifyArgs(args);
-  const config = await runtime.loadConfig(undefined, runtime.env);
   let responseText;
   if (options.file) {
     try {
@@ -685,33 +454,8 @@ async function classifyCommand(args, io, runtime) {
     responseText = await readStdin(io.stdin);
   }
   requireText(responseText, 'Classification input');
-
-  let systemPrompt;
-  if (options.system) {
-    systemPrompt = options.system;
-  } else if (options.systemFile) {
-    try {
-      systemPrompt = await readFile(options.systemFile, 'utf8');
-    } catch (err) {
-      throw new MiniplayerError(`Unable to read system prompt file ${options.systemFile}: ${err.message}`);
-    }
-  }
-
-  const records = await runtime.loadCatalog();
-  const output = await generateFromSelection({
-    explicitSelector: options.model,
-    config,
-    records,
-    prompt: buildClassificationPrompt(responseText),
-    system: systemPrompt,
-    tools: {}, // pure classify: NO tools
-    env: runtime.env,
-    random: runtime.random,
-    generate: runtime.generate,
-    debug: runtime.debug,
-    warn: runtime.warn,
-  });
-  const classification = parseClassificationOutput(output);
+  const agent = await createAgent(options, openTranscript(undefined, runtime), runtime, { bare: true });
+  const classification = parseClassificationOutput(await agent.turn(buildClassificationPrompt(responseText)));
   io.stdout.write(`${JSON.stringify(classification)}\n`);
   return 0;
 }
@@ -721,7 +465,7 @@ export async function execute(args, io, dependencies = {}) {
   const runtime = {
     loadConfig: dependencies.loadConfig ?? loadConfig,
     loadCatalog: dependencies.loadCatalog ?? ((opts) => loadCatalog({ env, ...opts })),
-    generate: dependencies.generate ?? generateOneShot,
+    generate: dependencies.generate ?? generateStep,
     random: dependencies.random ?? Math.random,
     env,
     debug: env.MINIPLAYER_DEBUG

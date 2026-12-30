@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import test from 'node:test';
 
-import { generateOneShot, hasProviderCredential, resolveProviderRoute } from '../src/providers.js';
+import { generateStep, hasProviderCredential, resolveProviderRoute } from '../src/providers.js';
 import { resolveCallableModel } from '../src/selector.js';
 
 const listed = {
@@ -61,7 +61,7 @@ test('a proxied request carries the app key and no provider key', async () => {
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   try {
-    const text = await generateOneShot({ record: pick('llmproxy/deepseek/d'), prompt: 'hi', tools: {}, config: {},
+    const { text } = await generateStep({ record: pick('llmproxy/deepseek/d'), messages: [{ role: 'user', content: 'hi' }], config: {},
       env: { ...env, LLMPROXY_URL: `http://127.0.0.1:${server.address().port}` } });
     assert.equal(text, 'pong');
     assert.equal(seen.url, '/deepseek/v1/chat/completions');

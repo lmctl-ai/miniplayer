@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import test from 'node:test';
-import { routed } from './helpers.js';
+import { bin, readSessions, routed, tempDir } from './helpers.js';
 import { main } from '../src/index.js';
 import { formatToolTrace, WRAP_UP_PROMPT } from '../src/cli.js';
 
@@ -35,6 +39,71 @@ test('formatToolTrace renders single-line stderr trace without ANSI escapes', ()
   assert.equal(line2, '[tool] lmgh\n');
 });
 
+test('formatToolTrace shows the command or path of a built-in tool on one short line', () => {
+  assert.equal(formatToolTrace({ toolName: 'bash', input: { command: 'a\n  b' } }), '[tool] bash a b\n');
+  assert.equal(formatToolTrace({ toolName: 'read', input: { path: 'x'.repeat(200) } }), `[tool] read ${'x'.repeat(77)}...\n`);
+});
+
+function chat(t, cwd = tempDir(t), home = tempDir(t)) {
+  const env = { ...process.env, MINIPLAYER_HOME: home };
+  const run = (args, lines) => {
+    const result = spawnSync(process.execPath, [bin, 'chat', '--no-wrapup', ...args], { cwd, env, input: lines.map((line) => `${line}\n`).join(''), encoding: 'utf8' });
+    return { ...result, id: /session: (\S+)/.exec(result.stderr)?.[1] };
+  };
+  return { cwd, home, env, run };
+}
+const use = (...calls) => JSON.stringify(calls.map(([name, input]) => ({ name, input })));
+
+test('chat runs tools, prints a trace, and --session continues the same conversation', (t) => {
+  const { cwd, home, run } = chat(t);
+  const edits = ['a', 'b', 'c'].map((letter) => ({ oldText: letter, newText: letter.toUpperCase() }));
+  const first = run(['-m', 'mock/Tools'], [use(['write', { path: 'f', content: 'a b c' }], ['edit', { path: 'f', edits }]), 'bye']);
+  assert.equal(first.status, 0, first.stderr);
+  assert.equal(readFileSync(join(cwd, 'f'), 'utf8'), 'A B C');
+  assert.match(first.stderr, /^\[tool\] write f\n\[tool\] edit f\nsession: /);
+  assert.match(first.stdout, /Successfully replaced 3 block\(s\) in f\.\nbye\n$/);
+
+  const second = run(['--session', first.id], ['again']);
+  assert.deepEqual([second.status, second.stdout, second.id], [0, 'again\n', first.id]);
+  const [{ messages }, ...others] = readSessions(home);
+  assert.equal(others.length, 0);
+  assert.equal(messages.filter((message) => message.role === 'user').length, 3);
+  assert.deepEqual(messages.find((message) => message.content[0]?.name === 'write').content[1].arguments, { path: 'f', edits });
+
+  const elsewhere = chat(t, tempDir(t), home).run(['--session', first.id], ['x']);
+  assert.equal(elsewhere.status, 1);
+  assert.match(elsewhere.stderr, /belongs to/);
+  assert.equal(run(['--session', '00000000-0000-4000-8000-000000000000'], ['x']).status, 1);
+});
+
+test('chat --permissions and --no-tools limit what a model can do', (t) => {
+  const { cwd, run } = chat(t);
+  const write = use(['write', { path: 'f', content: 'x' }]);
+  const denied = run(['-m', 'mock/Tools', '--permissions', 'read-only'], [write]);
+  assert.match(denied.stdout, /^Permission denied: /);
+  assert.match(run(['-m', 'mock/Tools', '--no-tools'], [write]).stdout, /Tool write not found/);
+  assert.equal(existsSync(join(cwd, 'f')), false);
+  assert.match(run(['-m', 'mock/Tools', '--permissions', 'some'], ['x']).stderr, /--permissions must be one of/);
+});
+
+test('/compact says when there is nothing to compact, and otherwise shrinks the session', (t) => {
+  const { stderr } = chat(t).run(['-m', 'mock/Echo'], ['/compact', 'one', 'two', '/compact']);
+  assert.match(stderr, /^nothing to compact\n\[compacted: \d+ -> \d+ tokens\]\n/);
+});
+
+test('SIGTERM stops a running tool and records the turn', { skip: process.platform === 'win32', timeout: 10_000 }, async (t) => {
+  const { cwd, home, env } = chat(t);
+  const child = spawn(process.execPath, [bin, 'chat', '-m', 'mock/Tools'], { cwd, env });
+  child.stdin.write(`${use(['bash', { command: '(sleep 1; touch survived) & echo up > started; sleep 30' }])}\n`);
+  while (!existsSync(join(cwd, 'started'))) await new Promise((resolve) => setTimeout(resolve, 20));
+  child.kill('SIGTERM');
+  const [code] = await once(child, 'exit');
+  assert.equal(code, 143);
+  assert.match(readSessions(home)[0].messages.at(-1).content[0].text, /Command aborted$/);
+  await new Promise((resolve) => setTimeout(resolve, 1200));
+  assert.equal(existsSync(join(cwd, 'survived')), false);
+});
+
 test('REPL chat loop processes user messages, /help, and /exit with wrap-up', async () => {
   const io = scriptedIo(['hello world', '/help', '/exit'], { isTTY: true });
   const exitCode = await main(['chat', '-m', 'mock/Echo'], io);
@@ -58,12 +127,14 @@ test('REPL --no-wrapup disables wrap-up on exit', async () => {
 
 test('REPL config wrapUp: false disables wrap-up on exit', async () => {
   const io = scriptedIo(['test message', '/exit'], { isTTY: true });
-  const exitCode = await main(['chat', '-m', 'mock/Echo'], io, {
-    loadConfig: async () => ({ wrapUp: false }),
+  const prompts = [];
+  const exitCode = await main(['chat', '-m', 'ollama/test'], io, {
+    loadConfig: async () => ({ wrapUp: false }), loadCatalog: async () => [routed('ollama/test')],
+    generate: async ({ prompt }) => { prompts.push(prompt); return 'ok'; },
   });
 
   assert.equal(exitCode, 0);
-  assert.ok(!io.output().stdout.includes('nothing to update'));
+  assert.deepEqual(prompts, ['test message']);
 });
 
 test('REPL wrap-up failure prints 1 line to stderr and never blocks exit', async () => {

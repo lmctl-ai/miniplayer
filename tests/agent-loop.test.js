@@ -1,0 +1,260 @@
+import assert from 'node:assert/strict';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import test from 'node:test';
+
+import { Agent } from '../src/agent-loop.js';
+import { Transcript, sessionsDirectory } from '../src/transcript.js';
+import { readSessions, routed, tempDir, toolCall } from './helpers.js';
+
+/** An agent on ollama/test whose model answers with `replies`, one per step (a value, or a function of the request). */
+function setup(t, replies, { config = {}, records = [routed('ollama/test')], env = {}, ...options } = {}) {
+  const cwd = tempDir(t);
+  const home = tempDir(t);
+  const requests = [];
+  const warnings = [];
+  const events = [];
+  const runtime = {
+    env: { MINIPLAYER_HOME: home, PATH: process.env.PATH, ...env }, random: () => 0.999, warn: (message) => warnings.push(message),
+    generate: async (request) => {
+      requests.push(request);
+      const reply = replies[requests.length - 1];
+      return typeof reply === 'function' ? reply(request) : reply;
+    },
+  };
+  const directory = sessionsDirectory(runtime.env);
+  const make = (transcript, extra) => new Agent({ runtime, config, loadRecords: async () => records, transcript, selector: 'ollama/test', system: 'S', ...options, ...extra });
+  const agent = make(Transcript.create({ directory, cwd }));
+  return {
+    cwd, home, requests, warnings, events, agent, runtime,
+    turn: (text, extra) => agent.turn(text, { onEvent: (event) => events.push(event), ...extra }),
+    resume: (extra) => make(Transcript.open({ directory, id: agent.transcript.id, cwd }), extra),
+    session: () => readSessions(home)[0],
+  };
+}
+const calls = (...list) => ({ toolCalls: list.map(([name, input], i) => toolCall(name, input, `c${i}`)), finishReason: 'tool-calls' });
+const results = (session) => session.messages.filter((message) => message.role === 'toolResult');
+const roles = (session) => session.messages.map((message) => message.role);
+
+test('a turn writes a file, edits it in three places, and stores the calls intact', async (t) => {
+  const edits = [{ oldText: 'one', newText: '1' }, { oldText: 'two', newText: '2' }, { oldText: 'three', newText: '3' }];
+  const { cwd, turn, requests, events, session } = setup(t, [
+    { ...calls(['write', { path: 'f', content: 'one\ntwo\nthree\n' }]), text: 'Writing.' }, calls(['edit', { path: 'f', edits }]), 'All done.',
+  ]);
+  assert.equal(await turn('go'), 'All done.');
+  assert.equal(readFileSync(join(cwd, 'f'), 'utf8'), '1\n2\n3\n');
+  assert.deepEqual(roles(session()), ['system', 'user', 'assistant', 'toolResult', 'assistant', 'toolResult', 'assistant']);
+  const [system, , , , second] = session().messages;
+  assert.equal(system.content, 'S');
+  assert.deepEqual(system.toolsAdded.map((tool) => tool.name), ['read', 'bash', 'edit', 'write']);
+  assert.deepEqual(second.content[0].arguments, { path: 'f', edits });
+  assert.equal(second.stopReason, 'toolUse');
+  assert.deepEqual(requests[2].messages.map((message) => message.role), ['user', 'assistant', 'tool', 'assistant', 'tool']);
+  assert.deepEqual(events.map((event) => event.type), ['text', 'tool_call', 'tool_result', 'tool_call', 'tool_result', 'text']);
+  assert.equal(requests[0].system, 'S');
+});
+
+test('bad calls become error results and the turn goes on', async (t) => {
+  const { turn, session } = setup(t, [
+    calls(['nope', {}], ['read', {}], ['read', { path: 'missing' }], ['bash', { command: 'exit 4' }]), 'ok',
+  ]);
+  assert.equal(await turn('go'), 'ok');
+  const [unknown, invalid, missing, failed] = results(session());
+  assert.ok([unknown, invalid, missing, failed].every((result) => result.isError));
+  assert.equal(unknown.content[0].text, 'Tool nope not found');
+  assert.match(invalid.content[0].text, /Validation failed for tool "read"/);
+  assert.match(missing.content[0].text, /ENOENT/);
+  assert.match(failed.content[0].text, /exited with code 4/);
+});
+
+test('a denied call is an error for the model, never a question', async (t) => {
+  const { cwd, turn, session, requests } = setup(t, [
+    calls(['bash', { command: 'touch no' }], ['write', { path: '../out', content: 'x' }], ['write', { path: 'in', content: 'x' }]), 'ok',
+  ], { permissions: 'workspace' });
+  assert.equal(await turn('go'), 'ok');
+  assert.deepEqual(requests[0].tools.map((tool) => tool.name), ['read', 'edit', 'write']);
+  const [bash, outside, inside] = results(session());
+  assert.match(bash.content[0].text, /^Permission denied: /);
+  assert.match(outside.content[0].text, /^Permission denied: .*outside/);
+  assert.equal(inside.isError, false);
+  assert.equal(readFileSync(join(cwd, 'in'), 'utf8'), 'x');
+});
+
+test('calls cut off by the output limit are not run', async (t) => {
+  const { turn, session } = setup(t, [{ ...calls(['bash', { command: 'touch no' }]), finishReason: 'length' }, 'ok']);
+  await turn('go');
+  assert.match(results(session())[0].content[0].text, /^Tool call "bash" was not executed: the response hit the output token limit/);
+});
+
+test('the step limit ends the turn with an error', async (t) => {
+  const step = calls(['bash', { command: 'true' }]);
+  const { turn, requests } = setup(t, [step, step, step], { config: { maxSteps: 2 } });
+  await assert.rejects(turn('go'), /Tool-call step limit \(2\)/);
+  assert.equal(requests.length, 2);
+});
+
+test('call ids repeated by the provider are made unique', async (t) => {
+  const step = calls(['bash', { command: 'true' }]);
+  const { turn, session, requests } = setup(t, [step, step, 'ok']);
+  await turn('go');
+  assert.deepEqual(results(session()).map((result) => result.toolCallId), ['c0', 'c0_2']);
+  assert.deepEqual(requests[2].messages.filter((message) => message.role === 'tool').map((message) => message.content[0].toolCallId), ['c0', 'c0_2']);
+});
+
+test('cancelling stops the tool, answers every pending call, and the session goes on', { skip: process.platform === 'win32', timeout: 10_000 }, async (t) => {
+  const controller = new AbortController();
+  const { agent, turn, session, resume, requests } = setup(t, [calls(['bash', { command: 'echo hi; sleep 30' }], ['bash', { command: 'true' }]), 'later']);
+  await assert.rejects(agent.turn('go', { signal: controller.signal, onEvent: (event) => { if (event.type === 'tool_call') setTimeout(() => controller.abort(), 200); } }));
+  assert.deepEqual(results(session()).map((result) => result.content[0].text), ['hi\n\nCommand aborted', 'Operation aborted']);
+  assert.equal(await resume().turn('again'), 'later');
+  assert.equal(requests[1].messages.at(-1).content, 'again');
+  assert.ok(turn);
+});
+
+test('a session killed during a tool call can be resumed', async (t) => {
+  const { agent, resume, requests, turn } = setup(t, ['first', 'second']);
+  await turn('one');
+  agent.transcript.appendMessage({ role: 'user', content: 'two' });
+  agent.transcript.appendMessage({ role: 'assistant', provider: 'ollama', model: 'test', stopReason: 'toolUse', content: [{ type: 'toolCall', id: 'x', name: 'bash', arguments: { command: 'true' } }] });
+  await resume().turn('three');
+  const [call, result, user] = requests[1].messages.slice(-3);
+  assert.equal(call.content[0].toolCallId, 'x');
+  assert.deepEqual(result.content[0].output, { type: 'error-text', value: 'No result provided' });
+  assert.equal(user.content, 'three');
+});
+
+test('known keys never reach the transcript, the model or an error', async (t) => {
+  const env = { DEEPSEEK_API_KEY: 'sk-deepseek-secret', LLMPROXY_KEY: 'proxy-secret-key' };
+  const { agent, turn, home, requests, session, events } = setup(t, [
+    calls(['bash', { command: 'echo $DEEPSEEK_API_KEY $LLMPROXY_KEY; printf config-%s secret; exit 1' }]), 'ok',
+    () => { throw new Error('401 for key sk-deepseek-secret'); },
+  ], { env, records: [routed('ollama/test'), routed('deepseek/x')], config: { provider: { openai: { apiKey: 'config-secret' } } } });
+  await turn('go');
+  await assert.rejects(turn('again'), (error) => error.message === '401 for key [redacted]');
+  assert.match(results(session())[0].content[0].text, /^\[redacted\] \[redacted\]\n\[redacted\]\n/);
+  const everything = readFileSync(session().path, 'utf8') + JSON.stringify([requests[1].messages.at(-1), events.at(-2)]);
+  assert.doesNotMatch(everything, /deepseek-secret|proxy-secret|config-secret/);
+  assert.equal(session().messages.at(-1).errorMessage, '401 for key [redacted]');
+  assert.ok(home && agent);
+});
+
+const busy = () => { throw Object.assign(new Error('rate limited'), { statusCode: 429 }); };
+const pool = { selector: undefined, records: [routed('ollama/a'), routed('ollama/b')], config: { pool: ['ollama/a', 'ollama/b'], poolOrdered: true } };
+
+test('another pool model takes over only before the first step has succeeded', async (t) => {
+  const first = setup(t, [busy, 'from b', 'b again'], pool);
+  assert.equal(await first.turn('go'), 'from b');
+  const { entries } = first.session();
+  assert.deepEqual(entries.filter((entry) => entry.type === 'model_change').map((entry) => entry.modelId), ['b']);
+  await first.turn('more');
+  assert.equal(first.requests[2].record.vendor_model_id, 'b', 'the session stays with the model that answered');
+
+  const later = setup(t, [calls(['bash', { command: 'true' }]), busy], pool);
+  await assert.rejects(later.turn('go'), /rate limited/);
+  assert.equal(later.requests.length, 2);
+  assert.equal(later.session().messages.at(-1).stopReason, 'error');
+});
+
+test('without a usable model nothing is written', async (t) => {
+  const { turn, home } = setup(t, [], { selector: undefined, config: { pool: ['nope/x'] } });
+  await assert.rejects(turn('go'), /Provider pool exhausted/);
+  assert.deepEqual(readSessions(home), []);
+});
+
+test('a model without tool support runs without tools, with one warning; --no-tools without one', async (t) => {
+  const records = [routed('ollama/test', { capabilities: { supports_function_calling: false } })];
+  const one = setup(t, ['a', 'b'], { records });
+  await one.turn('x');
+  await one.turn('y');
+  assert.deepEqual(one.requests.map((request) => request.tools), [[], []]);
+  assert.deepEqual(one.warnings, ['Model ollama/test does not support tool calling; running without tools.']);
+  const two = setup(t, ['a'], { records, tools: false });
+  await two.turn('x');
+  assert.deepEqual([two.requests[0].tools, two.warnings], [[], []]);
+});
+
+test('changes to the prompt and the tools are recorded as patches', async (t) => {
+  const { turn, resume, session, requests } = setup(t, ['a', 'b', 'c']);
+  await turn('x');
+  await resume().turn('y');
+  await resume({ system: 'T', permissions: 'read-only' }).turn('z');
+  const systems = session().messages.filter((message) => message.role === 'system');
+  assert.equal(systems.length, 2, 'an unchanged prompt is not repeated');
+  assert.equal(systems[1].content, 'T');
+  assert.deepEqual(systems[1].toolsRemoved, [{ name: 'bash' }, { name: 'edit' }, { name: 'write' }]);
+  assert.equal(requests[2].system, 'T');
+});
+
+test('bash commands can see the session and the model, and external tools run in the session directory', { skip: process.platform === 'win32' }, async (t) => {
+  const { cwd, agent, turn, session } = setup(t, [
+    calls(['bash', { command: 'echo $MINIPLAYER_SESSION_ID $MINIPLAYER_MODEL' }], ['where', { args: ['-c', 'pwd'] }]), 'ok',
+  ], { config: { tools: [{ name: 'where', command: 'sh' }] } });
+  await turn('go');
+  const [env, where] = results(session());
+  assert.equal(env.content[0].text, `${agent.transcript.id} ollama/test`);
+  assert.equal(JSON.parse(where.content[0].text).stdout, `${cwd}\n`);
+});
+
+test('a mistake in the permissions stops the session before the first request', async (t) => {
+  const { turn, requests } = setup(t, ['x'], { permissions: 'all' });
+  await assert.rejects(turn('go'), /--permissions must be one of/);
+  assert.equal(requests.length, 0);
+});
+
+test('a long session is summarised, and the summary is updated the next time', async (t) => {
+  const summaries = [];
+  const reply = (request) => {
+    if (!request.system.startsWith('You are a context summarization')) return `answer ${'x'.repeat(400)}`;
+    summaries.push(request);
+    return `## Goal\nsummary ${summaries.length}`;
+  };
+  const { cwd, turn, requests, session, resume } = setup(t, Array(20).fill(reply), { config: { compact: { thresholdTokens: 500 } }, tools: false });
+  for (let i = 1; i <= 8; i += 1) await turn(`question ${i} ${'y'.repeat(200)}`);
+  assert.ok(summaries.length >= 2);
+  assert.ok(summaries.every((request) => request.tools.length === 0));
+  assert.match(summaries[0].prompt, /^<conversation>\n\[User\]: question 1 /);
+  assert.match(summaries[1].prompt, /<previous-summary>\n## Goal\nsummary 1\n<\/previous-summary>/);
+  assert.doesNotMatch(summaries[1].prompt, /question 1 /);
+  const last = requests.at(-1).messages;
+  assert.match(last[0].content, new RegExp(`^The conversation history before this point was compacted.*summary ${summaries.length}`, 's'));
+  assert.match(last.at(-1).content, /question 8/);
+  const compaction = session().entries.find((entry) => entry.type === 'compaction');
+  assert.equal(compaction.systemMessage.content, 'S');
+  assert.ok(compaction.tokensBefore > 500 && compaction.usage && compaction.firstKeptEntryId);
+  await resume().turn('after');
+  assert.doesNotMatch(JSON.stringify(requests.at(-1).messages), /question 1 /);
+  assert.ok(cwd);
+});
+
+test('a failed summary is a warning, tried once per turn, and the turn goes on', async (t) => {
+  let attempts = 0;
+  const reply = (request) => {
+    if (!request.system.startsWith('You are a context')) return attempts && request.messages.length < 5 ? calls(['bash', { command: 'true' }]) : 'fine';
+    attempts += 1;
+    throw new Error('no summary today');
+  };
+  const { turn, warnings } = setup(t, Array(9).fill(reply), { config: { compact: { thresholdTokens: 1 } } });
+  await turn('one');
+  assert.equal(await turn('two'), 'fine');
+  assert.equal(attempts, 1);
+  assert.match(warnings[0], /Compaction failed: no summary today; continuing with the full context/);
+});
+
+test('compactNow keeps the last turn, and says when there is nothing to do', async (t) => {
+  const { agent, turn, requests } = setup(t, ['a', 'b', 'the summary', 'c']);
+  assert.equal(await agent.compactNow(), false);
+  await turn('one');
+  assert.equal(await agent.compactNow(), false);
+  await turn('two');
+  assert.equal(await agent.compactNow(), true);
+  await turn('three');
+  assert.deepEqual(requests.at(-1).messages.map((message) => message.role), ['user', 'assistant', 'user']);
+  assert.match(requests.at(-1).messages[0].content, /the summary.*two$/s);
+});
+
+test('a session file is private and holds no request settings', { skip: process.platform === 'win32' }, async (t) => {
+  const { cwd, turn, session } = setup(t, ['a']);
+  writeFileSync(join(cwd, 'x'), '');
+  await turn('one');
+  assert.doesNotMatch(readFileSync(session().path, 'utf8'), /apiKey|api_key/i);
+});

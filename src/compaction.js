@@ -1,195 +1,150 @@
-import { appendFile, mkdir, readFile, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+// Context compaction: summarise the older part of a session once it no longer fits the model's window.
+// The summary prompt follows pi's; see THIRD_PARTY_NOTICES.md.
+import { contentText } from './transcript.js';
 
-export const DEFAULT_FALLBACK_THRESHOLD_TOKENS = 100_000;
-export const DEFAULT_THRESHOLD_RATIO = 0.7;
+export const DEFAULT_WINDOW_TOKENS = 100_000;
+const RESERVE_TOKENS = 16_384;
+const KEEP_TOKENS = 20_000;
+const IMAGE_TOKENS = 1_200;
+const TOOL_RESULT_CHARS = 2_000;
 
-export function estimateContextTokens(messages, lastUsage) {
-  if (lastUsage && typeof lastUsage.inputTokens === 'number' && Number.isFinite(lastUsage.inputTokens) && lastUsage.inputTokens > 0) {
-    return lastUsage.inputTokens;
-  }
-  const serialized = JSON.stringify(messages || []);
-  return Math.ceil(serialized.length / 4);
+export const SUMMARY_SYSTEM_PROMPT = `You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a structured summary following the exact format specified.
+
+Do NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary.`;
+
+const FORMAT = `Use this EXACT format:
+
+## Goal
+[What is the user trying to accomplish? Can be multiple items if the session covers different tasks.]
+
+## Constraints & Preferences
+- [Any constraints, preferences, or requirements mentioned by user, or "(none)"]
+
+## Progress
+### Done
+- [x] [Completed tasks/changes]
+
+### In Progress
+- [ ] [Current work]
+
+### Blocked
+- [Issues preventing progress, if any]
+
+## Key Decisions
+- **[Decision]**: [Brief rationale]
+
+## Next Steps
+1. [Ordered list of what should happen next]
+
+## Critical Context
+- [Any data, examples, or references needed to continue, or "(none)"]
+
+Keep each section concise. Preserve exact file paths, function names, and error messages.`;
+const FIRST_SUMMARY = `The messages above are a conversation to summarize. Create a structured context checkpoint summary that another LLM will use to continue the work.\n\n${FORMAT}`;
+const NEXT_SUMMARY = `The messages above are NEW conversation messages to incorporate into the existing summary provided in <previous-summary> tags.
+
+Update the existing structured summary with new information. RULES:
+- PRESERVE all existing information from the previous summary
+- ADD new progress, decisions, and context from the new messages
+- UPDATE the Progress section: move items from "In Progress" to "Done" when completed
+- UPDATE "Next Steps" based on what was accomplished
+- If something is no longer relevant, you may remove it
+
+${FORMAT}`;
+
+export function contextWindow(id, record, config = {}) {
+  return config.contextWindow?.[id] ?? record.context_window?.total_tokens ?? record.context_window?.input_tokens ?? DEFAULT_WINDOW_TOKENS;
 }
 
-export function resolveCompactionThreshold({ record, config = {} } = {}) {
-  if (config.compact?.thresholdTokens !== undefined) {
-    return config.compact.thresholdTokens;
-  }
-  const totalTokens = record?.context_window?.total_tokens ?? record?.context_window?.input_tokens;
-  if (typeof totalTokens === 'number' && totalTokens > 0) {
-    const ratio = config.compact?.thresholdRatio ?? DEFAULT_THRESHOLD_RATIO;
-    return Math.floor(totalTokens * ratio);
-  }
-  return DEFAULT_FALLBACK_THRESHOLD_TOKENS;
+/** When to compact and how much recent context to keep. Small windows get proportional limits. */
+export function compactionLimits(window, { thresholdTokens, thresholdRatio } = {}) {
+  const override = thresholdTokens ?? (thresholdRatio === undefined ? undefined : Math.floor(window * thresholdRatio));
+  return {
+    threshold: override ?? window - Math.min(RESERVE_TOKENS, Math.floor(window / 4)),
+    keep: Math.min(KEEP_TOKENS, Math.floor((override ?? window) * 0.4)),
+  };
 }
 
-export function findUserTurnIndices(messages = []) {
-  const indices = [];
-  for (let i = 0; i < messages.length; i++) {
-    if (messages[i]?.role === 'user') indices.push(i);
+export function estimateTokens(message) {
+  if (message.role === 'compactionSummary') return Math.ceil(message.summary.length / 4);
+  if (typeof message.content === 'string') return Math.ceil(message.content.length / 4);
+  return (message.content ?? []).reduce((sum, block) => sum + (block.type === 'image' ? IMAGE_TOKENS
+    : Math.ceil((block.text ?? block.thinking ?? `${block.name}${JSON.stringify(block.arguments)}`).length / 4)), 0);
+}
+
+/** The size of the next request: what the provider last counted plus everything since, else an estimate of it all. */
+export function contextTokens(items, promptChars = 0) {
+  const counted = items.findLastIndex(({ message, kept }) => !kept && message.role === 'assistant'
+    && !['error', 'aborted'].includes(message.stopReason) && message.usage?.totalTokens > 0);
+  const base = counted >= 0 ? items[counted].message.usage.totalTokens : Math.ceil(promptChars / 4);
+  return items.slice(counted + 1).reduce((sum, { message }) => sum + (message.role === 'system' ? 0 : estimateTokens(message)), base);
+}
+
+/** The first item to keep, or -1 when there is nothing to summarise. A tool result is never cut from its call. */
+export function findCut(items, keep, { wholeTurns = false } = {}) {
+  const start = items[0]?.message.role === 'compactionSummary' ? 1 : 0;
+  const roles = wholeTurns ? ['user'] : ['user', 'assistant'];
+  const cuts = items.flatMap(({ message }, i) => (i >= start && roles.includes(message.role) ? [i] : []));
+  let tokens = 0;
+  for (let i = items.length - 1; i >= start; i -= 1) {
+    if (items[i].message.role !== 'system') tokens += estimateTokens(items[i].message);
+    if (tokens < keep) continue;
+    const cut = cuts.find((at) => at >= i) ?? cuts.at(-1) ?? -1;
+    return items.slice(start, cut).some(({ message }) => message.role !== 'system') ? cut : -1;
   }
-  return indices;
+  return -1;
 }
 
-export function shouldCompact({ messages = [], record, config = {}, lastUsage } = {}) {
-  const userIndices = findUserTurnIndices(messages);
-  if (userIndices.length <= 2) return false;
-  const currentTokens = estimateContextTokens(messages, lastUsage);
-  const threshold = resolveCompactionThreshold({ record, config });
-  return currentTokens > threshold;
-}
-
-export function buildCompactionPrompt(messagesToSummarize) {
-  const formatted = messagesToSummarize.map(m => {
-    const role = m.role || 'unknown';
-    const content = typeof m.content === 'string' ? m.content : JSON.stringify(m.content);
-    return `[${role}]: ${content}`;
+function serialize(messages) {
+  return messages.flatMap((message) => {
+    const text = contentText(message.content);
+    if (message.role === 'user') return [`[User]: ${text}`];
+    if (message.role === 'toolResult') {
+      return [`[Tool result]: ${text.length > TOOL_RESULT_CHARS ? `${text.slice(0, TOOL_RESULT_CHARS)}\n\n[... ${text.length - TOOL_RESULT_CHARS} more characters truncated]` : text}`];
+    }
+    if (message.role !== 'assistant') return [];
+    const calls = message.content.filter((block) => block.type === 'toolCall')
+      .map((call) => `${call.name}(${Object.entries(call.arguments).map(([key, value]) => `${key}=${JSON.stringify(value)}`).join(', ')})`);
+    return [...(text ? [`[Assistant]: ${text}`] : []), ...(calls.length ? [`[Assistant tool calls]: ${calls.join('; ')}`] : [])];
   }).join('\n\n');
-
-  return (
-    `You are an expert AI assistant performing session context compaction.\n` +
-    `Analyze the conversation history provided below.\n\n` +
-    `Extract and return ONLY a valid JSON object with the following schema:\n` +
-    `{\n` +
-    `  "summary": "Faithful carry-over of goals, decisions, state, open items, and file paths touched so work can continue seamlessly",\n` +
-    `  "notes": "Durable knowledge worth keeping across future launches (architecture decisions, conventions, pitfalls, findings) in markdown format"\n` +
-    `}\n\n` +
-    `Conversation history to summarize:\n${formatted}`
-  );
 }
 
-function parseCompactionJson(text) {
-  let cleaned = text.trim();
-  if (cleaned.startsWith('```')) {
-    cleaned = cleaned.replace(/^```(?:json)?\s*\n?/, '').replace(/\n?```\s*$/, '').trim();
+function touchedFiles(messages, previous = {}) {
+  const read = new Set(previous.readFiles);
+  const modified = new Set(previous.modifiedFiles);
+  for (const call of messages.flatMap((message) => (message.role === 'assistant' ? message.content : [])).filter((block) => block.type === 'toolCall')) {
+    if (typeof call.arguments?.path !== 'string') continue;
+    if (call.name === 'read') read.add(call.arguments.path);
+    if (call.name === 'edit' || call.name === 'write') modified.add(call.arguments.path);
   }
-  const match = cleaned.match(/\{[\s\S]*\}/);
-  if (!match) throw new Error('No JSON object found in compaction response');
-  const parsed = JSON.parse(match[0]);
-  if (!parsed || typeof parsed.summary !== 'string' || typeof parsed.notes !== 'string') {
-    throw new Error('Compaction JSON response must contain "summary" and "notes" string fields');
-  }
-  return parsed;
+  return { readFiles: [...read].filter((path) => !modified.has(path)).sort(), modifiedFiles: [...modified].sort() };
 }
 
-export async function compactSessionContext({
-  messages = [],
-  record,
-  config = {},
-  cwd = process.cwd(),
-  env = process.env,
-  generate,
-  signal,
-  warn,
-  stderr = process.stderr,
-  lastUsage,
-} = {}) {
-  const userIndices = findUserTurnIndices(messages);
-  if (userIndices.length <= 2) {
-    return { compacted: false, messages };
-  }
+const fileList = (tag, files) => (files.length ? `\n\n<${tag}>\n${files.join('\n')}\n</${tag}>` : '');
 
-  const currentTokens = estimateContextTokens(messages, lastUsage);
-  const threshold = resolveCompactionThreshold({ record, config });
-  if (currentTokens <= threshold) {
-    return { compacted: false, messages };
-  }
+/** The conversation being cut off as text, limited to what the model can read. */
+function conversation(messages, window) {
+  const text = serialize(messages);
+  const limit = Math.floor(window * 2.5); // characters; leaves room for the instructions and the answer
+  return `<conversation>\n${text.length > limit ? `[... earlier conversation left out]\n${text.slice(-limit)}` : text}\n</conversation>\n\n`;
+}
 
-  // Preserve the last 2 user turns verbatim
-  const splitIndex = userIndices[userIndices.length - 2];
-  const toSummarize = messages.slice(0, splitIndex);
-  const toKeep = messages.slice(splitIndex);
-
-  try {
-    const prompt = buildCompactionPrompt(toSummarize);
-    const reply = await generate({
-      record,
-      prompt,
-      config,
-      env,
-      signal,
-      cwd,
-      timeoutMs: 0,
-      tools: {}, // no tools for compaction
-    });
-
-    const parsed = parseCompactionJson(reply);
-
-    // Format UTC timestamp: yyyy-mm-dd-hhmmss
-    const now = new Date();
-    const yyyy = now.getUTCFullYear();
-    const mm = String(now.getUTCMonth() + 1).padStart(2, '0');
-    const dd = String(now.getUTCDate()).padStart(2, '0');
-    const hh = String(now.getUTCHours()).padStart(2, '0');
-    const min = String(now.getUTCMinutes()).padStart(2, '0');
-    const ss = String(now.getUTCSeconds()).padStart(2, '0');
-    const baseName = `${yyyy}-${mm}-${dd}-${hh}${min}${ss}-session-notes`;
-
-    const durableDir = join(cwd, 'durable-memory');
-    await mkdir(durableDir, { recursive: true });
-
-    let filename = `${baseName}.md`;
-    let notesPath = join(durableDir, filename);
-    let suffix = 0;
-    while (true) {
-      try {
-        await writeFile(notesPath, parsed.notes.trim() + '\n', { encoding: 'utf8', flag: 'wx' });
-        break;
-      } catch (err) {
-        if (err.code === 'EEXIST') {
-          suffix++;
-          filename = `${baseName}-${suffix}.md`;
-          notesPath = join(durableDir, filename);
-        } else {
-          throw err;
-        }
-      }
-    }
-
-    const indexPath = join(durableDir, 'index.md');
-    const pointer = `- [${filename}](./${filename}): Session notes from ${yyyy}-${mm}-${dd} ${hh}:${min}:${ss} UTC\n`;
-    let existingIndex = '';
-    try {
-      existingIndex = await readFile(indexPath, 'utf8');
-    } catch (err) {
-      if (err.code !== 'ENOENT') throw err;
-    }
-    if (!existingIndex.includes(filename)) {
-      const needsLeadingNewline = existingIndex.length > 0 && !existingIndex.endsWith('\n');
-      await appendFile(indexPath, (needsLeadingNewline ? '\n' : '') + pointer, 'utf8');
-    }
-
-    const firstKept = toKeep[0];
-    const foldedFirstUser = {
-      ...firstKept,
-      content: `Context summary: ${parsed.summary.trim()}\n\n${firstKept.content}`,
-    };
-    const compactedMessages = [
-      foldedFirstUser,
-      ...toKeep.slice(1),
-    ];
-
-    const newTokens = estimateContextTokens(compactedMessages, null);
-    const notesRelPath = `durable-memory/${filename}`;
-
-    try {
-      stderr?.write(`[compacted: ${currentTokens} -> ${newTokens} tokens, notes: ${notesRelPath}]\n`);
-    } catch {}
-
-    return {
-      compacted: true,
-      messages: compactedMessages,
-      notesFile: notesRelPath,
-      oldTokens: currentTokens,
-      newTokens,
-    };
-  } catch (error) {
-    warn?.(`Compaction failed: ${error.message}; keeping original context`);
-    return {
-      compacted: false,
-      messages,
-      error,
-    };
-  }
+/**
+ * Summarise everything before `cut`. `ask({ system, prompt })` makes one tool-free request and returns an assistant
+ * message. Returns the fields of a compaction entry.
+ */
+export async function summarize({ items, cut, previousDetails, window, ask }) {
+  const previous = items[0].message.role === 'compactionSummary' ? items[0].message.summary : null;
+  const messages = items.slice(previous === null ? 0 : 1, cut).map((item) => item.message);
+  const prompt = conversation(messages, window)
+    + (previous === null ? FIRST_SUMMARY : `<previous-summary>\n${previous}\n</previous-summary>\n\n${NEXT_SUMMARY}`);
+  const reply = await ask({ system: SUMMARY_SYSTEM_PROMPT, prompt });
+  if (reply.stopReason === 'length') throw new Error('the summary hit the output limit and is incomplete');
+  const text = contentText(reply.content).trim();
+  if (!text) throw new Error('the model returned no summary');
+  const details = touchedFiles(messages, previousDetails);
+  return {
+    summary: `${text}${fileList('read-files', details.readFiles)}${fileList('modified-files', details.modifiedFiles)}`,
+    firstKeptEntryId: items[cut].id, details, usage: reply.usage,
+  };
 }
