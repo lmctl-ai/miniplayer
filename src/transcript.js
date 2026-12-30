@@ -1,9 +1,9 @@
 // Session transcripts: append-only JSONL in pi's v3 session format, one file per session under
 // <home>/sessions/--<encoded cwd>--/<timestamp>_<uuidv7>.jsonl, so pi's own tools can read them.
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import {
-  appendFileSync, chmodSync, existsSync, linkSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync,
+  appendFileSync, chmodSync, existsSync, linkSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -202,22 +202,31 @@ function createLock(path, text) {
   } finally { rmSync(temporary, { force: true }); }
 }
 
+/**
+ * Remove a dead owner's lock; true when it is worth trying again at once. Only the holder of the guard named after that
+ * lock's content may remove it, so a lock created since it was read is never touched. A guard left by a crash is a dead
+ * owner's lock like any other.
+ */
+function removeStale(path, text, mine) {
+  const guard = `${path}.${createHash('sha256').update(text).digest('hex').slice(0, 12)}`;
+  if (!createLock(guard, mine)) {
+    const holder = readLock(guard);
+    return Boolean(holder && !holder.alive) && removeStale(guard, holder.text, mine);
+  }
+  try {
+    const current = readLock(path);
+    if (current?.text === text && !current.alive) rmSync(path, { force: true });
+  } finally { rmSync(guard, { force: true }); }
+  return true;
+}
+
 async function acquireLock(path, id) {
   const mine = JSON.stringify({ pid: process.pid, start: processStart(process.pid), nonce: randomUUID() });
   const deadline = Date.now() + LOCK_WAIT_MS;
   for (;;) {
     if (createLock(path, mine)) break;
     const owner = readLock(path);
-    if (owner && !owner.alive) {
-      // Move it aside, then look again: another process may have replaced it since we read it.
-      const aside = `${path}.${randomUUID()}`;
-      try { renameSync(path, aside); } catch { continue; }
-      const moved = readFileSync(aside, 'utf8');
-      const stale = moved === owner.text;
-      if (!stale) createLock(path, moved);
-      rmSync(aside, { force: true });
-      if (stale) continue;
-    }
+    if (owner && !owner.alive && removeStale(path, owner.text, mine)) continue;
     if (Date.now() >= deadline) throw new MiniplayerError(`Session ${id} is busy: another process is using it`);
     await new Promise((done) => setTimeout(done, LOCK_POLL_MS));
   }

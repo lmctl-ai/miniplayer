@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import fs, { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { once } from 'node:events';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import test from 'node:test';
@@ -130,6 +132,67 @@ test('two waiters cannot both take over a dead owner\'s lock', async (t) => {
   writeFileSync(`${session.path}.lock`, JSON.stringify({ pid: child.pid }));
   const results = await Promise.allSettled([open(session.id).lock(), open(session.id).lock(), open(session.id).lock()]);
   assert.equal(results.filter((result) => result.status === 'fulfilled').length, 1);
+});
+
+async function deadPid() {
+  const child = spawn(process.execPath, ['-e', '']);
+  await once(child, 'exit');
+  return child.pid;
+}
+
+test('taking over a stale lock never moves a lock that a live process has created since', async (t) => {
+  const { create } = setup(t);
+  const session = create();
+  session.appendMessage(user('hi'));
+  const lock = `${session.path}.lock`;
+  const live = JSON.stringify({ pid: process.pid, nonce: 'second' });
+  writeFileSync(lock, JSON.stringify({ pid: await deadPid() }));
+
+  const real = { readFileSync: fs.readFileSync, renameSync: fs.renameSync, rmSync: fs.rmSync };
+  const restore = () => { Object.assign(fs, real); syncBuiltinESMExports(); };
+  t.after(restore);
+  let replaced = false;
+  // A second process takes the lock over just after the waiter has read the dead one.
+  fs.readFileSync = (path, ...rest) => {
+    const text = real.readFileSync(path, ...rest);
+    if (path === lock && !replaced) { replaced = true; writeFileSync(lock, live); }
+    return text;
+  };
+  // A third creates a lock as soon as the path is free.
+  const third = (operation) => (path, ...rest) => {
+    operation(path, ...rest);
+    if (path === lock) writeFileSync(lock, JSON.stringify({ pid: process.pid, nonce: 'third' }), { flag: 'wx' });
+  };
+  fs.renameSync = third(real.renameSync);
+  fs.rmSync = third(real.rmSync);
+  syncBuiltinESMExports();
+
+  await assert.rejects(session.lock(), /is busy/);
+  restore();
+  assert.ok(replaced);
+  assert.equal(readFileSync(lock, 'utf8'), live);
+});
+
+test('a takeover waits for a live takeover and survives one that crashed', { timeout: 20_000 }, async (t) => {
+  const { create } = setup(t);
+  const session = create();
+  session.appendMessage(user('hi'));
+  const lock = `${session.path}.lock`;
+  const pid = await deadPid();
+  const guardOf = (path, text) => `${path}.${createHash('sha256').update(text).digest('hex').slice(0, 12)}`;
+  const stale = JSON.stringify({ pid, nonce: 'stale' });
+  const guard = guardOf(lock, stale);
+  writeFileSync(lock, stale);
+  writeFileSync(guard, JSON.stringify({ pid: process.pid }));
+  await assert.rejects(session.lock(), /is busy/);
+  assert.equal(readFileSync(lock, 'utf8'), stale);
+
+  // The process taking over died holding its guard, and so did the one that was clearing that guard.
+  const crashed = JSON.stringify({ pid, nonce: 'guard' });
+  writeFileSync(guard, crashed);
+  writeFileSync(guardOf(guard, crashed), JSON.stringify({ pid, nonce: 'guard of guard' }));
+  (await session.lock())();
+  assert.deepEqual(readdirSync(dirname(session.path)), [basename(session.path)], 'no lock files left behind');
 });
 
 test('a session file deleted while the session is open is written again in full', (t) => {
