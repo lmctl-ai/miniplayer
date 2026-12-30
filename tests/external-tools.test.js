@@ -12,6 +12,8 @@ import {
 
 const faketool = fileURLToPath(new URL('./fixtures/faketool.js', import.meta.url));
 
+const run = async (tool, input) => JSON.parse((await tool.execute(input, {})).content[0].text);
+
 test('sanitizeToolName normalizes tool names to [a-zA-Z0-9_-]', () => {
   assert.equal(sanitizeToolName('lmgit'), 'lmgit');
   assert.equal(sanitizeToolName('my-tool_1'), 'my-tool_1');
@@ -48,27 +50,23 @@ test('parseToolConfigItem handles strings and objects', () => {
   assert.throws(() => parseToolConfigItem(123), /Invalid tool config item/);
 });
 
-test('createExternalTools returns empty object when no tools configured', () => {
-  assert.deepEqual(createExternalTools(), Object.create(null));
-  assert.deepEqual(createExternalTools({ toolsConfig: [] }), Object.create(null));
-  assert.deepEqual(createExternalTools({ toolsConfig: null }), Object.create(null));
+test('no configured tools means no tools', () => {
+  for (const config of [undefined, null, []]) assert.deepEqual(createExternalTools(config), []);
 });
 
 test('external tool executes successfully and captures argv exactness without shell expansion', async () => {
-  const tools = createExternalTools({
-    toolsConfig: [{ name: 'faketool', command: faketool }],
-  });
-  assert.ok(tools.faketool);
+  const [tool] = createExternalTools([{ name: 'faketool', command: faketool }]);
+  assert.equal(tool.name, 'faketool');
 
   // Normal execution
-  const res1 = await tools.faketool.execute({ args: ['echo', 'hello', 'world'] });
+  const res1 = await run(tool, { args: ['echo', 'hello', 'world'] });
   assert.equal(res1.exit_code, 0);
   assert.equal(res1.stdout, 'hello world\n');
   assert.equal(res1.stderr, '');
   assert.equal(res1.truncated, false);
 
   // Shell metacharacters must not be expanded or executed
-  const res2 = await tools.faketool.execute({ args: ['echo', 'a; rm -rf /; echo b'] });
+  const res2 = await run(tool, { args: ['echo', 'a; rm -rf /; echo b'] });
   assert.equal(res2.exit_code, 0);
   assert.equal(res2.stdout, 'a; rm -rf /; echo b\n');
   assert.equal(res2.stderr, '');
@@ -76,10 +74,8 @@ test('external tool executes successfully and captures argv exactness without sh
 });
 
 test('external tool passes stdin to child process', async () => {
-  const tools = createExternalTools({
-    toolsConfig: [faketool],
-  });
-  const res = await tools.faketool.execute({
+  const [tool] = createExternalTools([faketool]);
+  const res = await run(tool, {
     args: ['echo'],
     stdin: 'custom input data',
   });
@@ -90,10 +86,8 @@ test('external tool passes stdin to child process', async () => {
 });
 
 test('external tool captures non-zero exit code and stderr', async () => {
-  const tools = createExternalTools({
-    toolsConfig: [faketool],
-  });
-  const res = await tools.faketool.execute({ args: ['fail', 'something went wrong'] });
+  const [tool] = createExternalTools([faketool]);
+  const res = await run(tool, { args: ['fail', 'something went wrong'] });
   assert.equal(res.exit_code, 1);
   assert.equal(res.stdout, '');
   assert.equal(res.stderr, 'error: something went wrong\n');
@@ -101,65 +95,43 @@ test('external tool captures non-zero exit code and stderr', async () => {
 });
 
 test('external tool bounds stdout to 256 KiB and sets truncated flag', async () => {
-  const tools = createExternalTools({
-    toolsConfig: [faketool],
-  });
-  const res = await tools.faketool.execute({ args: ['big', 'stdout', '300000'] });
+  const [tool] = createExternalTools([faketool]);
+  const res = await run(tool, { args: ['big', 'stdout', '300000'] });
   assert.equal(res.exit_code, 0);
   assert.equal(Buffer.byteLength(res.stdout, 'utf8'), MAX_STDOUT_BYTES);
   assert.equal(res.truncated, true);
 });
 
 test('external tool bounds stderr to 64 KiB and sets truncated flag', async () => {
-  const tools = createExternalTools({
-    toolsConfig: [faketool],
-  });
-  const res = await tools.faketool.execute({ args: ['big', 'stderr', '100000'] });
+  const [tool] = createExternalTools([faketool]);
+  const res = await run(tool, { args: ['big', 'stderr', '100000'] });
   assert.equal(res.exit_code, 0);
   assert.equal(Buffer.byteLength(res.stderr, 'utf8'), MAX_STDERR_BYTES);
   assert.equal(res.truncated, true);
 });
 
 test('external tool spawn failure (ENOENT) returns tool error result rather than crashing', async () => {
-  const tools = createExternalTools({
-    toolsConfig: ['nonexistent-binary-that-should-never-exist-xyz'],
-  });
-  const res = await tools['nonexistent-binary-that-should-never-exist-xyz'].execute({ args: ['test'] });
+  const [tool] = createExternalTools(['nonexistent-binary-that-should-never-exist-xyz']);
+  const res = await run(tool, { args: ['test'] });
   assert.equal(res.exit_code, null);
   assert.equal(res.stdout, '');
   assert.ok(res.stderr.includes('ENOENT') || res.stderr.includes('spawn'));
   assert.equal(res.truncated, false);
 });
 
-test('external tool emits telemetry tool_call and tool_result events', async () => {
-  const events = [];
-  const tools = createExternalTools({
-    toolsConfig: [{ name: 'faketool', command: faketool }],
-    onToolEvent: ev => events.push(ev),
-  });
-
-  await tools.faketool.execute({ args: ['echo', 'hi'] }, { toolCallId: 'call-123' });
-  assert.equal(events.length, 2);
-  assert.equal(events[0].type, 'tool_call');
-  assert.equal(events[0].toolName, 'faketool');
-  assert.equal(events[0].toolCallId, 'call-123');
-  assert.deepEqual(events[0].input, { args: ['echo', 'hi'] });
-
-  assert.equal(events[1].type, 'tool_result');
-  assert.equal(events[1].toolName, 'faketool');
-  assert.equal(events[1].toolCallId, 'call-123');
-  assert.equal(events[1].status, 'completed');
-  assert.equal(events[1].result.exit_code, 0);
+test('a failing tool is an error result, and a result can be cut to fit the model', async () => {
+  const [tool] = createExternalTools([faketool]);
+  assert.equal((await tool.execute({ args: ['fail', 'x'] }, {})).isError, true);
+  assert.equal((await tool.execute({ args: ['echo', 'x'] }, {})).isError, undefined);
+  const { content: [{ text }] } = await tool.execute({ args: ['big', 'stdout', '5000'] }, { maxResultBytes: 1000 });
+  assert.match(text, /^\{"exit_code":0,"stdout":"X+\n\[Result cut to 1000 bytes/);
 });
 
 test('external tool abort cancels in-flight execution and throws AbortError', async () => {
   const controller = new AbortController();
-  const tools = createExternalTools({
-    toolsConfig: [faketool],
-    signal: controller.signal,
-  });
+  const [tool] = createExternalTools([faketool]);
 
-  const promise = tools.faketool.execute({ args: ['sleep', '10000'] });
+  const promise = tool.execute({ args: ['sleep', '10000'] }, { signal: controller.signal });
   setTimeout(() => controller.abort(), 50);
 
   await assert.rejects(promise, { name: 'AbortError' });
@@ -168,20 +140,15 @@ test('external tool abort cancels in-flight execution and throws AbortError', as
 test('pre-aborted signal throws immediately without spawning', async () => {
   const controller = new AbortController();
   controller.abort();
-  const tools = createExternalTools({
-    toolsConfig: [faketool],
-    signal: controller.signal,
-  });
+  const [tool] = createExternalTools([faketool]);
 
-  await assert.rejects(tools.faketool.execute({ args: ['echo', 'hi'] }), { name: 'AbortError' });
+  await assert.rejects(tool.execute({ args: ['echo', 'hi'] }, { signal: controller.signal }), { name: 'AbortError' });
 });
 
 test('external tool handles tool early exit with large stdin without EPIPE crash', async () => {
-  const tools = createExternalTools({
-    toolsConfig: [faketool],
-  });
+  const [tool] = createExternalTools([faketool]);
   const largeStdin = 'a'.repeat(2 * 1024 * 1024); // 2 MiB
-  const res = await tools.faketool.execute({
+  const res = await run(tool, {
     args: ['fail', 'immediate failure'],
     stdin: largeStdin,
   });
@@ -196,7 +163,7 @@ test('JavaScript file tools preserve argv literally without a shell', async () =
   const args = ['a b', '"quoted"', 'trailing\\', '$(not-a-command)', ''];
   assert.deepEqual(toolSpawnSpec(faketool, args), { command: process.execPath, args: [faketool, ...args] });
   assert.deepEqual(toolSpawnSpec('ordinary-tool', args), { command: 'ordinary-tool', args });
-  const result = await createExternalTools({ toolsConfig: [faketool] }).faketool.execute({ args: ['echo', ...args] });
+  const result = await run(createExternalTools([faketool])[0], { args: ['echo', ...args] });
   assert.equal(result.exit_code, 0);
   assert.equal(result.stdout, args.join(' ') + '\n');
 });

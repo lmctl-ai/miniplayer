@@ -1,11 +1,10 @@
 import { spawn } from 'node:child_process';
 import { basename, extname, isAbsolute, join, resolve } from 'node:path';
-import { tool, jsonSchema } from 'ai';
 
 export const MAX_STDOUT_BYTES = 256 * 1024;
 export const MAX_STDERR_BYTES = 64 * 1024;
 
-const toolInputSchema = jsonSchema({
+const parameters = {
   type: 'object',
   properties: {
     args: {
@@ -20,7 +19,7 @@ const toolInputSchema = jsonSchema({
   },
   required: ['args'],
   additionalProperties: false,
-});
+};
 
 export function sanitizeToolName(name) {
   if (typeof name !== 'string' || !name.trim()) return 'tool';
@@ -72,39 +71,15 @@ export function signalGroup(child, sig) {
 
 export function executeExternalTool({
   command,
-  name,
   args = [],
   stdin,
   cwd = process.cwd(),
   env = process.env,
   signal,
-  onToolEvent,
-  toolCallId,
 }) {
-  const toolName = name || sanitizeToolName(command);
-  const inputPayload = { args, ...(stdin !== undefined ? { stdin } : {}) };
-
-  try {
-    onToolEvent?.({
-      type: 'tool_call',
-      toolName,
-      ...(toolCallId ? { toolCallId } : {}),
-      input: inputPayload,
-    });
-  } catch { /* telemetry must not crash tool */ }
-
   if (signal?.aborted) {
     const error = new Error('The tool operation was aborted');
     error.name = 'AbortError';
-    try {
-      onToolEvent?.({
-        type: 'tool_result',
-        toolName,
-        ...(toolCallId ? { toolCallId } : {}),
-        status: 'failed',
-        error: error.message,
-      });
-    } catch {}
     throw error;
   }
 
@@ -152,16 +127,6 @@ export function executeExternalTool({
         stderr: spawnError.message,
         truncated: false,
       };
-      try {
-        onToolEvent?.({
-          type: 'tool_result',
-          toolName,
-          ...(toolCallId ? { toolCallId } : {}),
-          status: 'failed',
-          result,
-          error: spawnError.message,
-        });
-      } catch {}
       return resolvePromise(result);
     }
 
@@ -213,16 +178,6 @@ export function executeExternalTool({
         stderr: error.message,
         truncated: false,
       };
-      try {
-        onToolEvent?.({
-          type: 'tool_result',
-          toolName,
-          ...(toolCallId ? { toolCallId } : {}),
-          status: 'failed',
-          result,
-          error: error.message,
-        });
-      } catch {}
       resolvePromise(result);
     });
 
@@ -231,15 +186,6 @@ export function executeExternalTool({
       if (signal?.aborted || aborted) {
         const err = new Error('The tool operation was aborted');
         err.name = 'AbortError';
-        try {
-          onToolEvent?.({
-            type: 'tool_result',
-            toolName,
-            ...(toolCallId ? { toolCallId } : {}),
-            status: 'failed',
-            error: err.message,
-          });
-        } catch {}
         return rejectPromise(err);
       }
 
@@ -250,57 +196,27 @@ export function executeExternalTool({
         truncated: stdoutTruncated || stderrTruncated,
       };
 
-      try {
-        onToolEvent?.({
-          type: 'tool_result',
-          toolName,
-          ...(toolCallId ? { toolCallId } : {}),
-          status: result.exit_code === 0 ? 'completed' : 'failed',
-          result,
-        });
-      } catch {}
-
       resolvePromise(result);
     });
   });
 }
 
-export function createExternalTools({
-  toolsConfig,
-  cwd = process.cwd(),
-  env = process.env,
-  signal,
-  onToolEvent,
-} = {}) {
-  if (!Array.isArray(toolsConfig) || toolsConfig.length === 0) {
-    return Object.create(null);
-  }
-
-  const tools = Object.create(null);
-  for (const item of toolsConfig) {
-    const spec = parseToolConfigItem(item);
-    if (!spec.command) continue;
-
-    tools[spec.name] = tool({
-      description: spec.brief || `External tool: ${spec.command}`,
-      inputSchema: toolInputSchema,
-      execute: async (input = {}, callOptions = {}) => {
-        const args = Array.isArray(input.args) ? input.args.map(String) : [];
-        const stdin = typeof input.stdin === 'string' ? input.stdin : undefined;
-        return executeExternalTool({
-          command: spec.command,
-          name: spec.name,
-          args,
-          stdin,
-          cwd,
-          env,
-          signal,
-          onToolEvent,
-          toolCallId: callOptions.toolCallId,
-        });
-      },
-    });
-  }
-
-  return tools;
+/** One tool definition per configured command. Its result reaches the model as JSON. */
+export function createExternalTools(toolsConfig) {
+  if (!Array.isArray(toolsConfig)) return [];
+  return toolsConfig.map(parseToolConfigItem).filter((spec) => spec.command).map((spec) => ({
+    name: spec.name,
+    description: spec.brief || `External tool: ${spec.command}`,
+    parameters,
+    snippet: spec.brief || `run \`${spec.command}\` with args`,
+    guidelines: [],
+    async execute({ args, stdin }, { cwd, env, signal, maxResultBytes = Infinity }) {
+      const result = await executeExternalTool({ command: spec.command, args, stdin, cwd, env, signal });
+      let text = JSON.stringify(result);
+      if (Buffer.byteLength(text) > maxResultBytes) {
+        text = `${Buffer.from(text).subarray(0, maxResultBytes).toString('utf8')}\n[Result cut to ${maxResultBytes} bytes to fit the model's context]`;
+      }
+      return { content: [{ type: 'text', text }], ...(result.exit_code === 0 ? {} : { isError: true }) };
+    },
+  }));
 }

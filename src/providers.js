@@ -2,7 +2,7 @@ import { createAnthropic } from '@ai-sdk/anthropic';
 import { createGoogleGenerativeAI } from '@ai-sdk/google';
 import { createOpenAI } from '@ai-sdk/openai';
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
-import { generateText, stepCountIs } from 'ai';
+import { generateText, jsonSchema, stepCountIs, tool } from 'ai';
 
 import { MiniplayerError } from './errors.js';
 import { resolveRequestTimeoutMs } from './config.js';
@@ -228,13 +228,17 @@ export async function generateOneShot({
   try {
     controller.signal.throwIfAborted();
     const model = createModel(record, config, env);
-    const toolSet = tools !== undefined ? tools : createExternalTools({
-      toolsConfig: config?.tools,
-      cwd,
-      env,
-      signal: controller.signal,
-      onToolEvent,
-    });
+    const toolSet = tools !== undefined ? tools : Object.fromEntries(createExternalTools(config?.tools).map((definition) => [definition.name, tool({
+      description: definition.description,
+      inputSchema: jsonSchema(definition.parameters),
+      execute: async (input, { toolCallId }) => {
+        const event = { toolName: definition.name, toolCallId, input };
+        onToolEvent?.({ type: 'tool_call', ...event });
+        const { content: [{ text }], isError } = await definition.execute(input, { cwd, env, signal: controller.signal });
+        onToolEvent?.({ type: 'tool_result', ...event, result: text, status: isError ? 'failed' : 'completed' });
+        return text;
+      },
+    })]));
     const hasTools = Boolean(toolSet && Object.keys(toolSet).length > 0);
     if (hasTools && record?.capabilities?.supports_function_calling === false) {
       const modelName = record.vendor_model_id || record.source_model_id || record.record_id;

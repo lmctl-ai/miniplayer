@@ -32,6 +32,7 @@
     "bin",
     "src",
     "README.md",
+    "THIRD_PARTY_NOTICES.md",
     "LICENSE"
   ],
   "publishConfig": {

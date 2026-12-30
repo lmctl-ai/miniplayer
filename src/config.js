@@ -5,6 +5,8 @@ import { join } from 'node:path';
 import { MiniplayerError } from './errors.js';
 import { validatePool } from './selection.js';
 import { parseToolConfigItem } from './external-tools.js';
+import { validatePermissions } from './permissions.js';
+import { BUILT_IN_TOOL_NAMES } from './tools/index.js';
 
 export const DEFAULT_REQUEST_TIMEOUT_MS = 60_000;
 const MAX_REQUEST_TIMEOUT_MS = 2_147_483_647;
@@ -31,9 +33,11 @@ export function defaultConfigPath() {
   return join(homedir(), '.config', 'miniplayer', 'config.json');
 }
 
+export const configPath = (env = process.env) => env.MINIPLAYER_CONFIG ?? defaultConfigPath();
+
 export async function loadConfig(filePath, env = process.env) {
   const explicitPath = filePath ?? env.MINIPLAYER_CONFIG;
-  const resolvedPath = explicitPath ?? defaultConfigPath();
+  const resolvedPath = filePath ?? configPath(env);
   let contents;
   try {
     contents = await readFile(resolvedPath, 'utf8');
@@ -95,11 +99,18 @@ export async function loadConfig(filePath, env = process.env) {
       if (FORBIDDEN_TOOL_NAMES.has(parsed.name)) {
         throw new MiniplayerError(`Config ${resolvedPath} tool name "${parsed.name}" is a reserved property name`);
       }
+      if (BUILT_IN_TOOL_NAMES.includes(parsed.name)) {
+        throw new MiniplayerError(`Config ${resolvedPath} tool name "${parsed.name}" is a built-in tool; give it another "name"`);
+      }
       if (seenNames.has(parsed.name)) {
         throw new MiniplayerError(`Config ${resolvedPath} duplicate tool name "${parsed.name}"`);
       }
       seenNames.add(parsed.name);
     }
+  }
+  if (config.permissions !== undefined) {
+    const external = (config.tools ?? []).map((item) => parseToolConfigItem(item).name);
+    validatePermissions(config.permissions, [...BUILT_IN_TOOL_NAMES, ...external], `Config ${resolvedPath}`);
   }
   if (config.wrapUp !== undefined && typeof config.wrapUp !== 'boolean') {
     throw new MiniplayerError(`Config ${resolvedPath} field "wrapUp" must be a boolean`);
