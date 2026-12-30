@@ -100,7 +100,8 @@ test('one writer at a time: a live owner blocks, a dead one is taken over', { ti
   const release = await session.lock();
   session.appendMessage(user('hi'));
   const other = open(session.id);
-  await assert.rejects(other.lock(), /is busy/);
+  await assert.rejects(other.lock(), (error) => /is busy/.test(error.message)
+    && error.message.endsWith(`Only if no miniplayer is using this session, delete the stale lock ${session.path}.lock`));
   // A short overlap is waited out, and the waiter sees what the owner wrote.
   setTimeout(() => { session.appendMessage(assistant('late')); release(); release(); }, 100);
   const second = await other.lock();

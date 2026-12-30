@@ -227,7 +227,7 @@ async function acquireLock(path, id) {
     if (createLock(path, mine)) break;
     const owner = readLock(path);
     if (owner && !owner.alive && removeStale(path, owner.text, mine)) continue;
-    if (Date.now() >= deadline) throw new MiniplayerError(`Session ${id} is busy: another process is using it`);
+    if (Date.now() >= deadline) throw new MiniplayerError(`Session ${id} is busy: another process is using it. Only if no miniplayer is using this session, delete the stale lock ${path}`);
     await new Promise((done) => setTimeout(done, LOCK_POLL_MS));
   }
   let held = true;
