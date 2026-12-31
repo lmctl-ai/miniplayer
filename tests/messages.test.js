@@ -32,6 +32,18 @@ test('usage is normalised per sdk and priced from the catalog', () => {
   const priced = normalizeUsage({ usage }, routed('openai/x', { pricing: { input_per_1m_tokens: 1, output_per_1m_tokens: 10, input_cache_read_per_1m_tokens: null } }));
   assert.ok(Math.abs(priced.cost.total - (40 + 200) / 1e6) < 1e-12);
   assert.equal(normalizeUsage({}, routed('openai/x')).cost.total, 0);
+
+  const tieredRecord = routed('anthropic/t', {
+    pricing: { input_per_1m_tokens: null, output_per_1m_tokens: null },
+    pricing_tiers: [
+      { prompt_tokens: { min: 0, max: 100_000 }, input: 0.1, output: 0.5, cache_read: 0.01, cache_write_5m: 0.125 },
+      { prompt_tokens: { min_exclusive: 100_000, max: null }, input: 0.5, output: 2.5, cache_read: 0.05, cache_write_5m: 0.625 },
+    ],
+  });
+  const lowTier = normalizeUsage({ usage: { inputTokens: 50_000, outputTokens: 1_000 } }, tieredRecord);
+  assert.ok(Math.abs(lowTier.cost.total - (50_000 * 0.1 + 1_000 * 0.5) / 1e6) < 1e-12);
+  const highTier = normalizeUsage({ usage: { inputTokens: 150_000, outputTokens: 1_000 } }, tieredRecord);
+  assert.ok(Math.abs(highTier.cost.total - (150_000 * 0.5 + 1_000 * 2.5) / 1e6) < 1e-12);
 });
 
 test('a result becomes a pi assistant message, metadata included', () => {

@@ -26,8 +26,11 @@ test('real ACP CLI runs tools, stores the session, and a second process resumes 
   client.updates.length = 0;
   await client.prompt(sessionId, 'two');
   assert.equal(readFileSync(join(home, 'f'), 'utf8'), '1 2 3');
-  assert.deepEqual(client.updates.map((update) => [update.sessionUpdate, update.status]), [['tool_call', 'in_progress'], ['tool_call_update', 'completed'], ['agent_message_chunk', undefined]]);
+  assert.deepEqual(client.updates.map((update) => [update.sessionUpdate, update.status]), [
+    ['tool_call', 'in_progress'], ['tool_call_update', 'completed'], ['agent_message_chunk', undefined], ['usage_update', undefined],
+  ]);
   assert.deepEqual([client.updates[0].kind, client.updates[0].title, client.updates[0].rawInput], ['edit', 'edit', { path: 'f', edits }]);
+  assert.deepEqual([client.updates[3].used, client.updates[3].size, client.updates[3].cost], [15, 100000, undefined]);
 
   const [stored] = readSessions(home);
   assert.equal(stored.header.id, sessionId);
@@ -41,7 +44,7 @@ test('real ACP CLI runs tools, stores the session, and a second process resumes 
   await second.request('initialize', { protocolVersion: 1 });
   assert.deepEqual(await second.request('session/load', { sessionId, cwd: home, mcpServers: [] }), { sessionId });
   assert.deepEqual(second.updates.map((update) => update.sessionUpdate),
-    ['user_message_chunk', 'agent_message_chunk', 'user_message_chunk', 'tool_call', 'tool_call_update', 'agent_message_chunk']);
+    ['user_message_chunk', 'agent_message_chunk', 'user_message_chunk', 'tool_call', 'tool_call_update', 'agent_message_chunk', 'usage_update']);
   await second.prompt(sessionId, 'three');
   assert.deepEqual(said(requests.at(-1)).filter(Boolean), ['one', 'ACK', 'two', 'Successfully replaced 3 block(s) in f.', 'ACK', 'three']);
 });

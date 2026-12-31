@@ -2,7 +2,7 @@ import './isolate.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { compactionLimits, contextTokens, contextWindow, estimateTokens, findCut, summarize } from '../src/compaction.js';
+import { compactionLimits, contextTokens, contextWindow, estimateTokens, findCut, priceTierTokens, summarize } from '../src/compaction.js';
 import { routed } from './helpers.js';
 
 const user = (text) => ({ role: 'user', content: [{ type: 'text', text }] });
@@ -12,11 +12,59 @@ const result = (text) => ({ role: 'toolResult', toolCallId: 'c', toolName: 't', 
 const items = (...messages) => messages.map((message, i) => ({ id: `e${i}`, message }));
 const usage = (totalTokens) => ({ usage: { totalTokens } });
 
-test('limits scale down with the window and can be overridden', () => {
+test('limits scale down with the window, cap at 200k by default, stay below higher price tiers, and respect overrides', () => {
+  assert.deepEqual(compactionLimits(1_000_000), { threshold: 200_000, keep: 20_000 });
   assert.deepEqual(compactionLimits(200_000), { threshold: 183_616, keep: 20_000 });
   assert.deepEqual(compactionLimits(8_000), { threshold: 6_000, keep: 3_200 });
+  assert.deepEqual(compactionLimits(1_000_000, { thresholdRatio: 0.5 }), { threshold: 500_000, keep: 20_000 });
   assert.deepEqual(compactionLimits(200_000, { thresholdRatio: 0.5 }), { threshold: 100_000, keep: 20_000 });
   assert.deepEqual(compactionLimits(200_000, { thresholdTokens: 1_000, thresholdRatio: 0.5 }), { threshold: 1_000, keep: 400 });
+
+  const vendorTiered = routed('anthropic/tiered', {
+    context_window: { total_tokens: 1_000_000 },
+    pricing_tiers: [
+      { prompt_tokens: { min: 0, max: 100_000 }, input: 0.1, output: 0.5 },
+      { prompt_tokens: { min_exclusive: 100_000, max: null }, input: 0.5, output: 2.5 },
+    ],
+  });
+  const scf200k = routed('gemini/tiered', {
+    context_window: { total_tokens: 1_048_576 },
+    pricing: {
+      input_per_1m_tokens: 1.25, output_per_1m_tokens: 10,
+      source_cost_fields: { input_cost_per_token_above_200k_tokens: 0.0000025, output_cost_per_token_above_200k_tokens: 0.000015 },
+    },
+  });
+  const scf272k = routed('openai/tiered', {
+    context_window: { total_tokens: 1_000_000 },
+    pricing: {
+      input_per_1m_tokens: 2, output_per_1m_tokens: 8,
+      source_cost_fields: { input_cost_per_token_above_272k_tokens: 0.000004 },
+    },
+  });
+  const ttlOnly = routed('anthropic/flat', {
+    context_window: { total_tokens: 1_000_000 },
+    pricing_tiers: [{ prompt_tokens: null, input: 4, output: 20 }],
+    pricing: {
+      input_per_1m_tokens: 4, output_per_1m_tokens: 20,
+      source_cost_fields: {
+        cache_creation_input_token_cost_above_1hr: 0.000008,
+        input_cost_per_token_above_100k_tokens_batches: 0.000008,
+        input_cost_per_token_above_100k_tokens: 0.000004, // same rate, not higher
+      },
+    },
+  });
+
+  assert.equal(priceTierTokens(vendorTiered), 100_000);
+  assert.equal(priceTierTokens(scf200k), 200_000);
+  assert.equal(priceTierTokens(scf272k), 272_000);
+  assert.equal(priceTierTokens(ttlOnly), undefined);
+
+  assert.deepEqual(compactionLimits(1_000_000, {}, vendorTiered), { threshold: 83_616, keep: 20_000 });
+  assert.deepEqual(compactionLimits(1_048_576, {}, scf200k), { threshold: 183_616, keep: 20_000 });
+  assert.deepEqual(compactionLimits(1_000_000, {}, scf272k), { threshold: 200_000, keep: 20_000 });
+  assert.deepEqual(compactionLimits(1_000_000, {}, ttlOnly), { threshold: 200_000, keep: 20_000 });
+  assert.deepEqual(compactionLimits(1_000_000, { thresholdTokens: 350_000 }, vendorTiered), { threshold: 350_000, keep: 20_000 });
+  assert.deepEqual(compactionLimits(1_000_000, { thresholdRatio: 0.4 }, vendorTiered), { threshold: 400_000, keep: 20_000 });
 });
 
 test('the window comes from the config, then the catalog, then a default', () => {

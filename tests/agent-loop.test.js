@@ -282,3 +282,54 @@ test('a model that was offered no tools cannot run one', async (t) => {
   assert.match(results(session())[0].content[0].text, /was not offered to this model/);
   assert.throws(() => readFileSync(join(cwd, 'f')), /ENOENT/);
 });
+
+test('1M-window models auto-compact above 200k by default and below higher-priced prompt tiers', async (t) => {
+  const summaries = [];
+  const reply = (tokens) => (request) => {
+    if (request.system?.startsWith('You are a context summarization')) {
+      summaries.push(request);
+      return { text: '## Goal\nsummary', usage: { inputTokens: 1_000, outputTokens: 200 } };
+    }
+    return { text: 'ok', usage: { inputTokens: tokens, outputTokens: 100 } };
+  };
+
+  const million = routed('openai/million', { context_window: { total_tokens: 1_000_000 } });
+  const plain = setup(t, [reply(205_000), reply(5_000), reply(5_000)], {
+    selector: 'openai/million', records: [million], env: { OPENAI_API_KEY: 'fixture' }, tools: false,
+  });
+  await plain.turn('first');
+  assert.equal(summaries.length, 0);
+  await plain.turn('second');
+  assert.equal(summaries.length, 1, 'compacts once context exceeds 200k on a 1M window');
+
+  summaries.length = 0;
+  const tiered = routed('anthropic/tiered', {
+    context_window: { total_tokens: 1_000_000 },
+    pricing_tiers: [
+      { prompt_tokens: { min: 0, max: 100_000 }, input: 0.1, output: 0.5 },
+      { prompt_tokens: { min_exclusive: 100_000, max: null }, input: 0.5, output: 2.5 },
+    ],
+  });
+  const tieredRun = setup(t, [reply(90_000), reply(5_000), reply(5_000)], {
+    selector: 'anthropic/tiered', records: [tiered], env: { ANTHROPIC_API_KEY: 'fixture' }, tools: false,
+  });
+  await tieredRun.turn('first');
+  assert.equal(summaries.length, 0);
+  await tieredRun.turn('second');
+  assert.equal(summaries.length, 1, 'compacts below the 100k price tier');
+});
+
+test('a single request exceeding a 429 TPM limit fails cleanly without looping when there is no prior history to compact', async (t) => {
+  const notices = [];
+  const { turn, requests } = setup(t, [
+    () => {
+      throw Object.assign(
+        new Error('Request too large on tokens per min (TPM): Limit 10000, Requested 25000.'),
+        { statusCode: 429 },
+      );
+    },
+  ], { onModelNotice: (msg) => notices.push(msg) });
+  await assert.rejects(turn('huge initial prompt'), /Request too large/);
+  assert.equal(requests.length, 1);
+  assert.deepEqual(notices, ['[rate limit: request exceeds 10000 tokens/min; nothing earlier to compact]']);
+});

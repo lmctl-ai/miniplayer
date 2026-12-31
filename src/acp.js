@@ -54,6 +54,14 @@ export class AcpAgent {
   toolResult(sessionId, { toolCallId, status, text }) {
     this.update(sessionId, { sessionUpdate: 'tool_call_update', toolCallId, status, content: [{ type: 'content', content: { type: 'text', text } }] });
   }
+  usage(sessionId, { used, size, cost }) {
+    this.update(sessionId, {
+      sessionUpdate: 'usage_update',
+      used,
+      size,
+      ...(cost === undefined ? {} : { cost: { amount: cost, currency: 'USD' } }),
+    });
+  }
   /** Share in-flight catalog loads; each agent refreshes at the catalog TTL. */
   records() {
     this.catalog ??= this.runtime.loadCatalog().finally(() => { this.catalog = null; });
@@ -118,7 +126,11 @@ export class AcpAgent {
       try { transcript = Transcript.open({ directory: this.directory, id: params.sessionId, cwd }); } catch (error) { throw invalid(error.message); }
       if (this.active.has(transcript.id)) throw new RpcError(-32000, 'session has an active prompt');
       const opened = await this.open(transcript);
-      if (method === 'session/load') this.replay(transcript);
+      if (method === 'session/load') {
+        this.replay(transcript);
+        const summary = await this.loaded.get(transcript.id)?.currentUsage();
+        if (summary) this.usage(transcript.id, summary);
+      }
       return opened;
     }
     if (method === 'session/prompt') return this.prompt(params);
@@ -137,6 +149,7 @@ export class AcpAgent {
         if (event.type === 'text') { this.text(sessionId, 'assistant', `${spoke ? '\n\n' : ''}${event.text}`); spoke = true; }
         if (event.type === 'tool_call') this.toolCall(sessionId, event);
         if (event.type === 'tool_result') this.toolResult(sessionId, event);
+        if (event.type === 'usage') this.usage(sessionId, event);
       } });
       return { stopReason: 'end_turn' };
     } catch (error) {

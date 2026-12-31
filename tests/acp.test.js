@@ -347,3 +347,60 @@ test('ACP permission and tool options apply, and a bad level fails session/new',
   await assert.rejects(bad.handle('session/new', { cwd, mcpServers: [] }), /--permissions must be one of/);
 });
 
+test('ACP emits usage_update with context size and cumulative session cost, and notices when a request exceeds TPM', async (t) => {
+  const cwd = tempDir(t);
+  const updates = [];
+  let calls = 0;
+  const record = routed('openai/priced', {
+    context_window: { total_tokens: 1_000_000 },
+    pricing: { input_per_1m_tokens: 2, output_per_1m_tokens: 10 },
+  });
+  const runtime = {
+    env: { MINIPLAYER_HOME: cwd, OPENAI_API_KEY: 'fixture' },
+    loadConfig: async () => ({ contextFiles: false }),
+    loadCatalog: async () => [record],
+    generate: async ({ system, messages }) => {
+      calls += 1;
+      if (system?.startsWith('You are a context summarization')) {
+        return { text: '## Goal\ncompacted', usage: { inputTokens: 20_000, outputTokens: 1_000 } };
+      }
+      if (calls === 1) return { text: 'first', usage: { inputTokens: 50_000, outputTokens: 5_000 } };
+      if (calls === 2) {
+        assert.equal(messages.length, 3);
+        throw Object.assign(
+          new Error('Rate limit reached on tokens per min (TPM): Limit 40000, Used 0, Requested 60000. Please try again in 30s.'),
+          { statusCode: 429 },
+        );
+      }
+      assert.match(messages[0].content, /compacted/);
+      return { text: 'second', usage: { inputTokens: 5_000, outputTokens: 500 } };
+    },
+  };
+  const agent = new AcpAgent({ runtime, model: 'openai/priced', send: (msg) => updates.push(msg.params.update) });
+  await initialize(agent);
+  const { sessionId } = await agent.handle('session/new', { cwd, mcpServers: [] });
+
+  await agent.handle('session/prompt', prompt(sessionId, 'turn 1'));
+  const firstUsage = updates.findLast((u) => u.sessionUpdate === 'usage_update');
+  // 50k * $2/1M + 5k * $10/1M = $0.10 + $0.05 = $0.15
+  assert.deepEqual(firstUsage, {
+    sessionUpdate: 'usage_update',
+    used: 55_000,
+    size: 1_000_000,
+    cost: { amount: 0.15, currency: 'USD' },
+  });
+
+  updates.length = 0;
+  await agent.handle('session/prompt', prompt(sessionId, 'turn 2'));
+  const thought = updates.find((u) => u.sessionUpdate === 'agent_thought_chunk');
+  assert.match(thought.content.text, /^\[rate limit: request exceeds 40000 tokens\/min; compacted \d+ -> \d+ tokens\]$/);
+  const secondUsage = updates.findLast((u) => u.sessionUpdate === 'usage_update');
+  // cumulative cost: $0.15 (turn 1) + ($0.04 + $0.01 = $0.05 summary) + ($0.01 + $0.005 = $0.015 turn 2) = $0.215
+  assert.deepEqual(secondUsage, {
+    sessionUpdate: 'usage_update',
+    used: 5_500,
+    size: 1_000_000,
+    cost: { amount: 0.215, currency: 'USD' },
+  });
+});
+

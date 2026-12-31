@@ -6,7 +6,7 @@ import test from 'node:test';
 
 import { marked, memoryIo, routed, tempDir } from './helpers.js';
 import { main } from '../src/index.js';
-import { createModel, generateStep, hasProviderCredential } from '../src/providers.js';
+import { createModel, generateStep, hasProviderCredential, parseRateLimitError, tryAgainMs } from '../src/providers.js';
 
 test('requires the key a route names before creating a model', () => {
   assert.throws(() => createModel(routed('openrouter/vendor/model'), {}, {}), /Missing API key.*OPENROUTER_API_KEY/);
@@ -61,13 +61,13 @@ async function retryServer(t, reply) {
     let body = '';
     for await (const chunk of req) body += chunk;
     requests.push(JSON.parse(body).model);
-    const { status = 200, after, drop, hold } = reply(requests.length);
+    const { status = 200, after, drop, hold, message = 'provider busy' } = reply(requests.length);
     if (drop) return req.socket.destroy();
     if (hold) return;
     res.writeHead(status, { 'content-type': 'application/json', ...(after === undefined ? {} : { 'Retry-After': after }) });
     res.end(JSON.stringify(status === 200 ? {
       id: 'fixture', model: requests.at(-1), choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
-    } : { error: { message: 'provider busy' } }));
+    } : { error: { message } }));
   });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
@@ -190,4 +190,66 @@ test('a redirect fails instead of taking the key to another host', async (t) => 
     await assert.rejects(model.doGenerate({ prompt: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }] }));
   }
   assert.equal(reached, 0);
+});
+
+test('tryAgainMs and parseRateLimitError parse wait durations and single-request TPM overflows', () => {
+  assert.equal(tryAgainMs('Please try again in 3.719s.'), 3719);
+  assert.equal(tryAgainMs('try again in 12 s'), 12000);
+  assert.equal(tryAgainMs('Please try again in 450ms.'), 450);
+  assert.equal(tryAgainMs('Please try again in 1m20.5s.'), 80500);
+  assert.equal(tryAgainMs('rate reached, try again in a minute'), 60000);
+  assert.equal(tryAgainMs('try again in another region'), undefined);
+
+  const withinLimit = parseRateLimitError(
+    'Rate limit reached on tokens per min (TPM): Limit 4000000, Used 3711563, Requested 536326. Please try again in 3.719s.',
+    600_000,
+  );
+  assert.deepEqual(withinLimit, {
+    isTpm: true, limit: 4_000_000, requested: 536_326, retryMs: 3719, requestExceedsLimit: false,
+  });
+
+  const overLimit = parseRateLimitError(
+    'Rate limit reached on tokens per min (TPM): Limit 400000, Used 0, Requested 536326. Please try again in 80.4s.',
+    500_000,
+  );
+  assert.deepEqual(overLimit, {
+    isTpm: true, limit: 400_000, requested: 536_326, retryMs: 80400, requestExceedsLimit: true,
+  });
+
+  const proseOver = parseRateLimitError(
+    'This request would exceed your rate limit of 50,000 input tokens per minute.',
+    65_000,
+  );
+  assert.equal(proseOver.requestExceedsLimit, true);
+  assert.equal(proseOver.limit, 50_000);
+});
+
+test('TPM 429 with "try again in N s" waits (bounded) across more than 3 attempts and reports each wait', async (t) => {
+  const clock = fakeClock();
+  const { requests, config } = await retryServer(t, (n) => [
+    { status: 429, message: 'Rate limit reached on tokens per min (TPM): Limit 4000000, Used 3700000, Requested 500000. Please try again in 3.7s.' },
+    { status: 429, message: 'Rate limit reached on tokens per min (TPM): Limit 4000000, Used 3650000, Requested 500000. Please try again in 12 s.' },
+    { status: 429, message: 'Rate limit reached on tokens per min (TPM): Limit 4000000, Used 3600000, Requested 500000. Please try again in 4.5s.' },
+    { status: 429, message: 'Rate limit reached on tokens per min (TPM): Limit 4000000, Used 3900000, Requested 500000. Please try again in 300s.' },
+    {},
+  ][n - 1]);
+  const io = memoryIo('hello\n');
+  assert.equal(await main(['chat', '-m', retryRecord.miniplayer.id], io, {
+    env: { ...retryEnv, MINIPLAYER_HOME: tempDir(t) },
+    loadConfig: async () => ({ ...config, contextFiles: false }),
+    loadCatalog: async () => [retryRecord],
+    generate: (options) => generateStep({ ...options, retryClock: clock }),
+  }), 0, io.output().stderr);
+  assert.equal(io.output().stdout, 'ok\n');
+  assert.equal(requests.length, 5);
+  assert.deepEqual(clock.waits, [3700, 12000, 4500, 60000]);
+  assert.deepEqual(
+    io.output().stderr.match(/^\[rate limit: .*\]$/gm),
+    [
+      '[rate limit: tokens per minute reached; waiting 3.7s]',
+      '[rate limit: tokens per minute reached; waiting 12s]',
+      '[rate limit: tokens per minute reached; waiting 4.5s]',
+      '[rate limit: tokens per minute reached; waiting 60s]',
+    ],
+  );
 });

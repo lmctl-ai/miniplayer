@@ -10,7 +10,7 @@ import { writeSessionNotes } from './notes.js';
 import { createPolicy } from './permissions.js';
 import { isMockRecord } from './mock.js';
 import { generateFromPool, MODEL_SELECTION_HINT } from './pool.js';
-import { generateStep } from './providers.js';
+import { generateStep, parseRateLimitError } from './providers.js';
 import { createRedactor } from './redact.js';
 import { BlockedModelError, resolveCallableModel } from './selector.js';
 import { catalogPool } from './selection.js';
@@ -32,6 +32,7 @@ export class Agent {
     this.cwd = transcript.cwd;
     this.tools = tools ? createTools(config) : [];
     this.warned = new Set();
+    this.tpmLimits = new Map();
   }
 
   /** Validates the permission settings, so a mistake in them stops the session before it starts. */
@@ -79,22 +80,32 @@ export class Agent {
     const maxSteps = this.config.maxSteps ?? DEFAULT_MAX_STEPS;
     for (let step = 0; step < maxSteps; step += 1) {
       await this.compactIfNeeded(record, signal);
-      const startedAt = Date.now();
+      let compactedForRateLimit = false;
+      let startedAt;
       let result;
-      try {
-        result = step === 0 && automatic
-          ? await generateFromPool(candidates, (candidate, { hasNext }) => {
-            record = candidate.record;
-            this.runtime.info?.(`model: ${this.redact(candidate.selector)}`);
-            return this.request(record, text, signal, { failoverOnRateLimit: hasNext });
-          }, { signal, debug: message => this.runtime.debug?.(this.redact(message)) })
-          : await this.request(record, text, signal);
-        signal?.throwIfAborted();
-      } catch (error) {
-        const message = this.redact(String(error?.message ?? error));
-        const aborted = Boolean(signal?.aborted);
-        this.transcript.appendMessage(failedAssistantMessage(record, { aborted, message: aborted ? 'Request was aborted' : message }));
-        throw this.redactError(error, message);
+      for (;;) {
+        startedAt = Date.now();
+        try {
+          result = step === 0 && automatic && !compactedForRateLimit
+            ? await generateFromPool(candidates, (candidate, { hasNext }) => {
+              record = candidate.record;
+              this.runtime.info?.(`model: ${this.redact(candidate.selector)}`);
+              return this.request(record, text, signal, { failoverOnRateLimit: hasNext });
+            }, { signal, debug: message => this.runtime.debug?.(this.redact(message)) })
+            : await this.request(record, text, signal);
+          signal?.throwIfAborted();
+          break;
+        } catch (error) {
+          if (!signal?.aborted && !compactedForRateLimit && error?.statusCode === 429
+            && await this.compactForRateLimit(record, error, signal)) {
+            compactedForRateLimit = true;
+            continue;
+          }
+          const message = this.redact(String(error?.message ?? error));
+          const aborted = Boolean(signal?.aborted);
+          this.transcript.appendMessage(failedAssistantMessage(record, { aborted, message: aborted ? 'Request was aborted' : message }));
+          throw this.redactError(error, message);
+        }
       }
       const { provider, model, id } = modelRef(record);
       if (this.transcript.lastModel !== id) this.transcript.append('model_change', { provider, modelId: model });
@@ -104,7 +115,11 @@ export class Agent {
       const answer = contentText(reply.content);
       if (answer) onEvent({ type: 'text', text: answer });
       const calls = reply.content.filter((block) => block.type === 'toolCall');
-      if (calls.length === 0) return answer;
+      if (calls.length === 0) {
+        const usage = this.usageSummary(record);
+        if (usage) onEvent({ type: 'usage', ...usage });
+        return answer;
+      }
       for (const call of calls) await this.runCall(call, reply.stopReason, record, signal, onEvent);
       signal?.throwIfAborted();
     }
@@ -157,6 +172,17 @@ export class Agent {
     this.onModelNotice?.(message);
   }
 
+  reportInfo(notice) {
+    const message = this.redact(notice);
+    this.runtime.info?.(message);
+    this.onModelNotice?.(message);
+  }
+
+  reportRateLimitWait({ delayMs, rateLimit }) {
+    const seconds = Number((delayMs / 1000).toFixed(1));
+    this.reportInfo(`[rate limit: ${rateLimit?.isTpm ? 'tokens per minute reached; ' : ''}waiting ${seconds}s]`);
+  }
+
   // ---- requests ---------------------------------------------------------------------------------
 
   items() { return contextEntries(this.transcript.activePath()); }
@@ -206,6 +232,8 @@ export class Agent {
   request(record, prompt, signal, options) {
     const { text, tools } = this.systemFor(record);
     return this.generate({
+      estimatedTokens: this.contextSize(record),
+      onRetry: (retry) => this.reportRateLimitWait(retry),
       ...options, record, prompt, tools, signal,
       ...(text ? { system: text } : {}),
       messages: toModelMessages(this.items().map((item) => item.message), { record, tools: tools.length > 0 }),
@@ -271,13 +299,77 @@ export class Agent {
     return contextTokens(this.items(), text.length + JSON.stringify(tools).length);
   }
 
+  usageSummary(record) {
+    const path = this.transcript.activePath();
+    if (!path.some((entry) => (entry.message?.usage?.totalTokens ?? entry.usage?.totalTokens ?? 0) > 0)) return null;
+    const { id } = modelRef(record);
+    const size = contextWindow(id, record, this.config);
+    const used = this.contextSize(record);
+    const totalCost = path.reduce((sum, entry) => sum + (entry.message?.usage?.cost?.total ?? entry.usage?.cost?.total ?? 0), 0);
+    const priced = Number.isFinite(record?.pricing?.input_per_1m_tokens)
+      || Number.isFinite(record?.pricing?.output_per_1m_tokens)
+      || (Array.isArray(record?.pricing_tiers) && record.pricing_tiers.length > 0)
+      || (Array.isArray(record?.api_price_tiers) && record.api_price_tiers.length > 0);
+    return {
+      used,
+      size,
+      ...(priced || totalCost > 0 ? { cost: Number(totalCost.toFixed(6)) } : {}),
+    };
+  }
+
+  async currentUsage(signal) {
+    await this.loadCatalog();
+    const path = this.transcript.activePath();
+    if (!path.some((entry) => (entry.message?.usage?.totalTokens ?? entry.usage?.totalTokens ?? 0) > 0)) return null;
+    let record;
+    try {
+      [{ record }] = await this.selectModels(signal);
+    } catch {
+      const saved = this.selector ?? this.transcript.lastModel;
+      record = this.records?.find((item) => item?.miniplayer?.id === saved);
+      if (!record) return null;
+    }
+    await this.loadContext();
+    return this.usageSummary(record);
+  }
+
   async compactIfNeeded(record, signal) {
     const { id } = modelRef(record);
     const window = contextWindow(id, record, this.config);
-    const { threshold, keep } = compactionLimits(window, this.config.compact);
+    const tpm = this.tpmLimits.get(id);
+    let { threshold, keep } = compactionLimits(window, this.config.compact, record);
+    if (tpm) {
+      const bounded = compactionLimits(Math.min(window, tpm));
+      threshold = Math.min(threshold, bounded.threshold);
+      keep = Math.min(keep, bounded.keep);
+    }
     const items = this.items();
     if (this.compactionFailed || this.contextSize(record) <= threshold) return;
-    await this.compact({ record, items, cut: findCut(items, keep), window, signal });
+    const primaryCut = findCut(items, keep);
+    const cut = primaryCut >= 0 ? primaryCut : findCut(items, 1, { wholeTurns: true });
+    await this.compact({ record, items, cut, window: tpm ? Math.min(window, tpm) : window, signal });
+  }
+
+  async compactForRateLimit(record, error, signal) {
+    const before = this.contextSize(record);
+    const rateLimit = parseRateLimitError(error, before);
+    if (!rateLimit.requestExceedsLimit) return false;
+    const { id } = modelRef(record);
+    const limit = rateLimit.limit ?? Math.max(1_000, Math.floor(before / 2));
+    this.tpmLimits.set(id, Math.min(this.tpmLimits.get(id) ?? Infinity, limit));
+    const window = Math.min(contextWindow(id, record, this.config), limit);
+    const { keep } = compactionLimits(window);
+    const items = this.items();
+    const primaryCut = findCut(items, keep);
+    const cut = primaryCut >= 0 ? primaryCut : findCut(items, 1);
+    if (cut < 0) {
+      this.reportInfo(`[rate limit: request exceeds ${limit} tokens/min; nothing earlier to compact]`);
+      return false;
+    }
+    return this.compact({
+      record, items, cut, window, signal,
+      formatNotice: (after, notes) => `[rate limit: request exceeds ${limit} tokens/min; compacted ${before} -> ${after} tokens${notes ? `, notes: ${notes}` : ''}]`,
+    });
   }
 
   /** For /compact: keep only the last turn, however small the session is. */
@@ -295,14 +387,17 @@ export class Agent {
     } finally { release(); }
   }
 
-  async compact({ record: current, items, cut, window, signal }) {
+  async compact({ record: current, items, cut, window, signal, formatNotice }) {
     if (cut < 0) return false;
     const path = this.transcript.activePath();
     const previous = path.findLast((entry) => entry.type === 'compaction');
     const ask = async ({ system, prompt }) => {
       signal?.throwIfAborted();
       const startedAt = Date.now();
-      const result = await this.generate({ record: current, prompt, system, messages: [{ role: 'user', content: prompt }], tools: [], signal });
+      const result = await this.generate({
+        record: current, prompt, system, messages: [{ role: 'user', content: prompt }], tools: [], signal,
+        onRetry: (retry) => this.reportRateLimitWait(retry),
+      });
       return assistantMessage(result, current, startedAt);
     };
     const tokensBefore = this.contextSize(current);
@@ -314,7 +409,10 @@ export class Agent {
         systemMessage: { role: 'system', content: system.content, sections: system.sections, ...(system.tools.length ? { toolsAdded: system.tools } : {}), timestamp: Date.now() },
       });
       const notes = await this.writeNotes(items.slice(0, cut), window, ask);
-      this.runtime.info?.(`[compacted: ${tokensBefore} -> ${this.contextSize(current)} tokens${notes ? `, notes: ${notes}` : ''}]`);
+      const after = this.contextSize(current);
+      this.reportInfo(formatNotice
+        ? formatNotice(after, notes)
+        : `[compacted: ${tokensBefore} -> ${after} tokens${notes ? `, notes: ${notes}` : ''}]`);
       return true;
     } catch (error) {
       signal?.throwIfAborted();

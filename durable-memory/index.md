@@ -8,3 +8,4 @@ This index records durable notes and architectural decisions for miniplayer.
 - [2026-10-12-catalog-routes.md](./2026-10-12-catalog-routes.md): Zero-config providers from the lmprice `miniplayer` column: routing and precedence. The fallback table it describes is gone in v3.
 - [overview-build-status.md](./overview-build-status.md): Overview, how to build and test, CI layout, current status and next steps.
 - [2026-12-30-harness-v3.md](./2026-12-30-harness-v3.md): Harness v3: built-in tools, permissions, pi-format transcripts, one agent loop; decisions and live findings.
+- [2026-12-31-compaction-and-usage.md](./2026-12-31-compaction-and-usage.md): Default 200k and price-tier compaction thresholds, 429 TPM wait and pre-compaction, and context/cost reporting in `chat` and `acp`.

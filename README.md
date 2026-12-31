@@ -114,8 +114,11 @@ Miniplayer prints each automatically attempted model to stderr. Before the first
 selection moves to the next provider, if any, on HTTP 429, connection refused, host or network unreachable, DNS
 failure, or connect timeout. On the last or only candidate, or after selecting a model, a 429 retries the same model.
 Overload responses (HTTP 503 or 529) also retry the same model.
-Retries honor `Retry-After` within a one-minute retry window; the request timeout still applies. Header, body or
-total timeouts, connection resets, and socket hang-ups are not retried: the provider may already have billed the request.
+Retries honor `Retry-After` and `"try again in ..."` rate-limit hints (up to 60s per wait) within a bounded retry
+window, reporting one line on stderr (or an ACP notice) when waiting; if a single request alone exceeds a
+tokens-per-minute limit, `chat` and `acp` compact the session first and retry. In `run` and `classify`, the request
+timeout still applies. Header, body or total timeouts, connection resets, and socket hang-ups are not retried: the
+provider may already have billed the request.
 
 - **Brand-new models**: `<provider>/<any-model>` works for any provider the catalog routes, even if
   that exact model is not listed yet. An unknown provider fails with the list of known providers.
@@ -146,6 +149,7 @@ miniplayer chat -m ollama/qwen2.5:14b --no-tools --no-context-files
 ```
 
 - Each tool call prints one line to stderr: `[tool] <name> <command, path or args>`.
+- After each turn with token usage, `chat` prints `[context: <used>/<size> tokens, cost: $<amount>]` to stderr (cost is omitted when the model has no catalog pricing).
 - `/compact` summarises the conversation so far, `/help` lists the commands, `/exit` leaves.
 - `Ctrl-C` cancels a running turn, including its commands; at the prompt it leaves.
 - On exit the session id is printed to stderr. Without `-m`, `--session` keeps the model that answered last.
@@ -195,7 +199,8 @@ miniplayer acp -m deepseek/deepseek-flash --system-file agent-prompt.txt
 ```
 
 Supported: `session/new`, `session/load` (replays the conversation as updates), `session/resume`, `session/prompt`,
-`session/cancel`, and `session/update` notifications for text and tool calls. `acp` takes the same `--permissions`,
+`session/cancel`, and `session/update` notifications for text, tool calls, notices, and `usage_update` (`used`, `size`,
+and cumulative `cost` in `USD` when priced). `acp` takes the same `--permissions`,
 `--no-tools`, `--system` and `--no-context-files` options as `chat`. miniplayer never asks the client for permission:
 what the level does not allow is refused. MCP servers and image prompts are not supported.
 
@@ -298,9 +303,11 @@ miniplayer sessions --json
 
 ### Context compaction
 
-When a conversation nears the model's context window, miniplayer asks the model for a summary of the older part and
-continues with the summary and the recent messages. The full conversation stays in the session file. It starts at the
-window minus 16384 tokens (or a quarter of a small window) and keeps about the last 20000. If it fails, the
+When a conversation nears the compaction threshold, miniplayer asks the model for a summary of the older part and
+continues with the summary and the recent messages. The full conversation stays in the session file. By default,
+compaction starts at the smaller of 200,000 tokens and the model's window minus 16,384 tokens (or a quarter of a small
+window), and stays below any catalog prompt-token tier above which longer prompts cost more; it keeps up to the last
+20,000 tokens. `compact.thresholdTokens` and `compact.thresholdRatio` override the default. If compaction fails, the
 session continues uncompacted, with a warning. For a model the catalog does not list, set its window:
 `"contextWindow": {"ollama/qwen2.5:14b": 32768}`; otherwise 100000 is assumed.
 
