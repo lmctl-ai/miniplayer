@@ -28,15 +28,6 @@ test('an unlisted deepseek model resolves to the compatible provider and direct 
   assert.equal(model.modelId, 'deepseek-flash');
 });
 
-test('aliases resolve before direct provider passthrough', async () => {
-  const records = await loadCatalog(fixturePath);
-  const result = resolveCallableModel(records, 'fast-default', {
-    'fast-default': 'deepseek/deepseek-flash',
-  });
-  assert.equal(result.selector, 'deepseek/deepseek-flash');
-  assert.equal(result.record.vendor_model_id, 'deepseek-flash');
-});
-
 test('ollama passthrough accepts colon-bearing local model ids', async () => {
   const records = await loadCatalog(fixturePath);
   const result = resolveCallableModel(records, 'ollama/qwen2.5:14b');
@@ -90,8 +81,6 @@ test('a bare id fails and suggests up to five full ids, closest first', () => {
     assert.deepEqual(ids.slice(0, 2), ['openai/gpt-5-nano', 'openrouter/openai/gpt-5-nano']);
     return true;
   });
-  // An alias may still point at a full id.
-  assert.equal(resolveCallableModel(records, 'nano', { nano: 'openai/gpt-5-nano' }).selector, 'openai/gpt-5-nano');
 });
 
 test('other id fields never select a model', () => {

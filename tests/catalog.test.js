@@ -35,13 +35,6 @@ test('resolves a listed model by its full id', async () => {
   assert.throws(() => resolveCallableModel(records, 'missing'), /No model matches/);
 });
 
-test('resolves aliases before exact catalog lookup', async () => {
-  const records = await loadCatalog(fixturePath);
-  const result = resolveCallableModel(records, 'cheap', { cheap: 'openrouter/vendor/fast' });
-  assert.equal(result.selector, 'openrouter/vendor/fast');
-  assert.equal(result.record.record_id, 'openrouter:vendor/fast');
-});
-
 test('a missing catalog error says how to supply one', async () => {
   await assert.rejects(
     () => loadCatalog('/nonexistent/model_list.json'),

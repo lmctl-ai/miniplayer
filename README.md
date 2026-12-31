@@ -15,7 +15,7 @@ Any model of any provider in the catalog is selected by one id, `<provider>/<mod
 
 - **`chat` and `acp` can now edit files and run commands by default.** Use `--permissions read-only`, `--permissions workspace`
   or `--no-tools` for less, or set `permissions` in the config.
-- Model ids are always `<provider>/<model>`. Bare names fail with suggestions. This also applies to `model`, `pool` and aliases.
+- Model ids are always `<provider>/<model>`. Bare names fail with suggestions.
 - Sessions are stored in a new format. Sessions of 2.x are left where they are and cannot be resumed.
 - `durable-memory/index.md` in the prompt, notes at compaction and the wrap-up turn are off unless `"durableMemory": true`.
 - Context files are also read from parent directories and the config directory, and `CLAUDE.md` counts.
@@ -98,11 +98,18 @@ miniplayer models --routed --provider xai --json
 ```
 
 How it works: each catalog record miniplayer can call directly carries a ready-made route in its
-`miniplayer` field (`{id, provider, model, sdk, base_url, key_env}`, published by lmprice). `-m`, `model`,
-`pool` and aliases take that `id`, always `<provider>/<model>` (`anthropic/claude-opus-5-5`, `openai/gpt-6`,
+`miniplayer` field (`{id, provider, model, sdk, base_url, key_env}`, published by lmprice). `-m` takes
+that `id`, always `<provider>/<model>` (`anthropic/claude-opus-5-5`, `openai/gpt-6`,
 `together_ai/meta-llama/...`, `openrouter/<gateway id>`). A bare model name fails and suggests full ids.
 The route alone decides the SDK (`anthropic`, `openai`, `google` or `openai-compatible`), the base URL and the
 key env var, so miniplayer needs no provider table of its own.
+
+Without `-m` or a saved model, miniplayer picks one model per available provider from lmprice: routed chat models
+with tool support, both prices, no block, and no elapsed deprecation date. It picks the lowest sum of input and
+output prices, breaking ties by newer catalog creation date, then by ID. It requires the route's key environment
+variable for this automatic choice. Keyless local models are only candidates if the server lists them.
+Miniplayer prints the model it is trying to stderr and moves to the next provider on a rate limit or connection
+failure before the first step succeeds. If no candidate qualifies, specify `-m`.
 
 - **Brand-new models**: `<provider>/<any-model>` works for any provider the catalog routes, even if
   that exact model is not listed yet. An unknown provider fails with the list of known providers.
@@ -306,7 +313,6 @@ Example configuration:
 
 ```json
 {
-  "model": "deepseek/deepseek-flash",
   "requestTimeoutMs": 60000,
   "permissions": { "level": "workspace" },
   "tools": ["git"],
@@ -316,11 +322,8 @@ Example configuration:
 
 ### Config options
 
-- `model`: default model id.
-- `pool`: model ids to choose from. If one is rate-limited or unreachable, the next is tried, until a turn's first
-  reply has arrived.
-- `poolOrdered`: try `pool` in order instead of shuffled.
-- `aliases`: map of your own names to model ids.
+Model selection is not a config option. Old `model`, `pool`, `poolOrdered` and `aliases` entries are ignored;
+miniplayer reports once that they can be deleted, including the config path.
 - `requestTimeoutMs`: request timeout of `run` and `classify` (default 60000). `chat` and `acp` have none.
 - `permissions`: see "Permissions".
 - `tools`: external tools, see "External tools".
@@ -360,7 +363,9 @@ miniplayer models --source openrouter --provider deepseek --max-input-price 1
 miniplayer models --routed --provider anthropic     # id, provider, key_set (yes | no | keyless)
 ```
 
-Blocked old model IDs are hidden unless you pass `models --all`; selecting one reports its replacement and where it was set, without switching to the replacement. An old ID with no direct route fails locally, while `llmproxy/` warns and lets the proxy decide.
+lmprice's `blocked` records are hidden unless you pass `models --all`. Selecting a blocked ID reports its replacement
+and whether it came from `-m` or a saved session, without switching to the replacement. A blocked direct ID fails
+locally, while `llmproxy/` warns and lets the proxy decide. Long-running sessions recheck the catalog at its cache TTL.
 
 List providers with their route and whether the key env var is set right now (never its value):
 

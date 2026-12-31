@@ -140,15 +140,22 @@ test('known keys never reach the transcript, the model or an error', async (t) =
 });
 
 const busy = () => { throw Object.assign(new Error('rate limited'), { statusCode: 429 }); };
-const pool = { selector: undefined, records: [routed('ollama/a'), routed('ollama/b')], config: { pool: ['ollama/a', 'ollama/b'], poolOrdered: true } };
+const pool = {
+  selector: undefined, env: { OPENAI_API_KEY: 'fixture', ANTHROPIC_API_KEY: 'fixture' },
+  records: ['openai/a', 'anthropic/b'].map((id, index) => routed(id, {
+    pricing: { input_per_1m_tokens: index, output_per_1m_tokens: 0 }, capabilities: { supports_function_calling: true },
+  })),
+};
 
 test('another pool model takes over only before the first step has succeeded', async (t) => {
-  const first = setup(t, [busy, 'from b', 'b again'], pool);
+  const first = setup(t, [busy, 'from b', 'b again', busy], pool);
   assert.equal(await first.turn('go'), 'from b');
   const { entries } = first.session();
   assert.deepEqual(entries.filter((entry) => entry.type === 'model_change').map((entry) => entry.modelId), ['b']);
   await first.turn('more');
   assert.equal(first.requests[2].record.vendor_model_id, 'b', 'the session stays with the model that answered');
+  await assert.rejects(first.turn('resume'), /rate limited/);
+  assert.equal(first.requests.length, 4, 'a saved model does not fall back to the default pool');
 
   const later = setup(t, [calls(['bash', { command: 'true' }]), busy], pool);
   await assert.rejects(later.turn('go'), /rate limited/);
@@ -157,8 +164,8 @@ test('another pool model takes over only before the first step has succeeded', a
 });
 
 test('without a usable model nothing is written', async (t) => {
-  const { turn, home } = setup(t, [], { selector: undefined, config: { pool: ['nope/x'] } });
-  await assert.rejects(turn('go'), /Provider pool exhausted/);
+  const { turn, home } = setup(t, [], { selector: undefined, records: [] });
+  await assert.rejects(turn('go'), /Specify -m\/--model/);
   assert.deepEqual(readSessions(home), []);
 });
 

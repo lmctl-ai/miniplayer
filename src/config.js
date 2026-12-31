@@ -3,7 +3,6 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 
 import { MiniplayerError } from './errors.js';
-import { validatePool } from './selection.js';
 import { parseToolConfigItem } from './external-tools.js';
 import { validatePermissions } from './permissions.js';
 import { BUILT_IN_TOOL_NAMES } from './tools/index.js';
@@ -56,15 +55,8 @@ export async function loadConfig(filePath, env = process.env) {
   if (!config || typeof config !== 'object' || Array.isArray(config)) {
     throw new MiniplayerError(`Config ${resolvedPath} must contain a JSON object`);
   }
-  if (config.aliases !== undefined && (!config.aliases || typeof config.aliases !== 'object' || Array.isArray(config.aliases))) {
-    throw new MiniplayerError(`Config ${resolvedPath} field "aliases" must be an object`);
-  }
   if (config.provider !== undefined && (!config.provider || typeof config.provider !== 'object' || Array.isArray(config.provider))) {
     throw new MiniplayerError(`Config ${resolvedPath} field "provider" must be an object`);
-  }
-  if (config.pool !== undefined) validatePool(config.pool, resolvedPath);
-  if (config.poolOrdered !== undefined && typeof config.poolOrdered !== 'boolean') {
-    throw new MiniplayerError(`Config ${resolvedPath} field "poolOrdered" must be a boolean`);
   }
   if (config.tools !== undefined) {
     if (!Array.isArray(config.tools)) {
@@ -149,21 +141,8 @@ export async function loadConfig(filePath, env = process.env) {
   return config;
 }
 
-export function resolveAlias(selector, aliases = {}) {
-  let resolved = selector;
-  const visited = new Set();
-
-  while (Object.hasOwn(aliases, resolved)) {
-    if (visited.has(resolved)) {
-      throw new MiniplayerError(`Alias cycle detected while resolving "${selector}"`);
-    }
-    visited.add(resolved);
-    const next = aliases[resolved];
-    if (typeof next !== 'string' || next.length === 0) {
-      throw new MiniplayerError(`Alias "${resolved}" must resolve to a non-empty string`);
-    }
-    resolved = next;
-  }
-
-  return resolved;
+export function obsoleteModelConfigNotice(config, env) {
+  const fields = ['model', 'pool', 'poolOrdered', 'aliases'].filter(field => Object.hasOwn(config, field));
+  if (!fields.length) return undefined;
+  return `Configuration file ${JSON.stringify(configPath(env))}: ${fields.map(field => `"${field}"`).join(', ')} ${fields.length === 1 ? 'is' : 'are'} no longer used and can be deleted.`;
 }

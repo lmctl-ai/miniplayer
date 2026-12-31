@@ -24,7 +24,7 @@ function setup(t) {
   const env = { MINIPLAYER_CONFIG: config, MINIPLAYER_HOME: dir, LLMPROXY_URL: 'https://proxy.example', LLMPROXY_KEY: 'fixture-proxy', OPENAI_API_KEY: 'fixture-provider' };
   const calls = [];
   const warnings = [];
-  let records = [tombstone, routed(next)];
+  let records = [tombstone, routed(next, { pricing: { input_per_1m_tokens: 1, output_per_1m_tokens: 1 }, capabilities: { supports_function_calling: true } })];
   const deps = { env, loadConfig, loadCatalog: async () => records, generate: async ({ record }) => { calls.push(record.miniplayer.id); return 'answer'; } };
   return { dir, config, calls, warnings, deps, catalog: value => { records = value; }, configure: value => writeFileSync(config, JSON.stringify(value)),
     async run(...args) {
@@ -41,31 +41,31 @@ function assertNotice(text, id, replacement, source) {
   assert.doesNotMatch(text, /No model matches|Did you mean/);
 }
 
-for (const how of ['option', 'config', 'config alias']) {
-  test(`a direct blocked model from ${how} fails before a request`, async t => {
-    const { run, configure, config, calls } = setup(t);
-    let args = [];
-    if (how === 'option') args = ['--model', old];
-    if (how === 'config') configure({ model: old });
-    if (how === 'config alias') { configure({ aliases: { previous: old } }); args = ['-m', 'previous']; }
-    const result = await run('run', ...args, 'hello');
-    assert.equal(result.code, 1);
-    assert.equal(result.stdout, '');
-    assert.equal(result.stderr.trimEnd().split('\n').length, 1);
-    assertNotice(result.stderr, old, next, how === 'option' ? 'the -m/--model option' : `configuration file "${config}"`);
-    if (how === 'config alias') assert.match(result.stderr, /alias "previous"/);
-    assert.deepEqual(calls, []);
-  });
-}
+test('a direct blocked model from the option fails before a request', async t => {
+  const { run, calls } = setup(t);
+  const result = await run('run', '--model', old, 'hello');
+  assert.equal(result.code, 1);
+  assert.equal(result.stdout, '');
+  assert.equal(result.stderr.trimEnd().split('\n').length, 1);
+  assertNotice(result.stderr, old, next, 'the -m/--model option');
+  assert.deepEqual(calls, []);
+});
 
-test('a configured pool announces a blocked entry before using an already configured alternate', async t => {
+test('obsolete config fields are ignored and named in one notice, even with outdated values', async t => {
   const { run, configure, config, calls } = setup(t);
-  configure({ pool: [old, next], poolOrdered: true });
+  configure({ model: old, pool: false, poolOrdered: 'obsolete', aliases: { previous: old } });
   const result = await run('run', 'hello');
   assert.equal(result.code, 0);
-  assert.equal(result.stderr.trimEnd().split('\n').length, 1);
-  assertNotice(result.stderr, old, next, config);
+  const lines = result.stderr.trimEnd().split('\n');
+  assert.equal(lines.length, 2);
+  assert.ok(lines[0].includes(JSON.stringify(config)));
+  assert.match(lines[0], /"model", "pool", "poolOrdered", "aliases" are no longer used and can be deleted/);
+  assert.equal(lines[1], `model: ${next}`);
+  assert.ok(!result.stderr.includes(old));
   assert.deepEqual(calls, [next]);
+  const alias = await run('run', '-m', 'previous', 'hello');
+  assert.equal(alias.code, 1);
+  assert.match(alias.stderr, /use the full provider\/model id/);
 });
 
 for (const id of [old, throughProxy]) {
@@ -92,7 +92,7 @@ test('a blocked proxy model reaches the proxy unchanged and warns via ACP and st
   const updates = [];
   const runtime = { ...deps, warn: text => warnings.push(text) };
   const connect = model => new AcpAgent({ runtime, model, send: value => updates.push(value.params.update) });
-  const proxy = connect();
+  const proxy = connect(throughProxy);
   const newSession = async agent => {
     await agent.handle('initialize', { protocolVersion: 1 });
     return (await agent.handle('session/new', { cwd: dir, mcpServers: [] })).sessionId;
@@ -102,9 +102,11 @@ test('a blocked proxy model reaches the proxy unchanged and warns via ACP and st
   await proxy.handle('session/prompt', prompt(id));
   await proxy.handle('session/prompt', prompt(id));
   const notices = updates.filter(update => update.sessionUpdate === 'agent_thought_chunk');
-  assert.equal(notices.length, 1);
-  assertNotice(notices[0].content.text, throughProxy, `llmproxy/${next}`, config);
-  assert.deepEqual(warnings, [notices[0].content.text]);
+  assert.equal(notices.length, 2);
+  assert.ok(notices[0].content.text.includes(JSON.stringify(config)));
+  assert.match(notices[0].content.text, /"model" is no longer used/);
+  assertNotice(notices[1].content.text, throughProxy, `llmproxy/${next}`, 'the -m/--model option');
+  assert.deepEqual(warnings, notices.map(update => update.content.text));
   assert.deepEqual(updates.filter(u => u.sessionUpdate === 'agent_message_chunk').map(u => u.content.text), ['answer', 'answer']);
 
   const direct = connect(old);
@@ -113,9 +115,31 @@ test('a blocked proxy model reaches the proxy unchanged and warns via ACP and st
     assertNotice(error.message, old, next, 'the -m/--model option');
     return true;
   });
-  assert.equal(warnings.length, 2);
-  assertNotice(warnings[1], old, next, 'the -m/--model option');
+  assert.equal(warnings.length, 3);
+  assertNotice(warnings[2], old, next, 'the -m/--model option');
   assert.deepEqual(calls, [throughProxy, throughProxy]);
+});
+
+test('an open ACP session checks for newly blocked models when the catalog TTL expires', async t => {
+  const { dir, catalog, deps, calls } = setup(t);
+  deps.env.MINIPLAYER_PRICE_TTL = '0';
+  catalog([routed(old)]);
+  const agent = new AcpAgent({ runtime: deps, send: () => {} });
+  await agent.handle('initialize', { protocolVersion: 1 });
+  // Open the first turn explicitly; a resumed connection reads the model from the session.
+  agent.model = old;
+  const { sessionId } = await agent.handle('session/new', { cwd: dir, mcpServers: [] });
+  const prompt = { sessionId, prompt: [{ type: 'text', text: 'hello' }] };
+  await agent.handle('session/prompt', prompt);
+  agent.model = undefined;
+  await agent.handle('session/resume', { cwd: dir, mcpServers: [], sessionId });
+  await agent.handle('session/prompt', prompt);
+  catalog([tombstone]);
+  await assert.rejects(agent.handle('session/prompt', prompt), error => {
+    assertNotice(error.message, old, next, `session "${sessionId}"`);
+    return true;
+  });
+  assert.deepEqual(calls, [old, old]);
 });
 
 test('models hides blocked ids in text and JSON, and --all includes them', async t => {

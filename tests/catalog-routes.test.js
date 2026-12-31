@@ -32,7 +32,7 @@ test('a selector matches miniplayer.id only', () => {
   assert.equal(record.record_id, 'litellm:gpt-6');
   assert.equal(passthrough, false);
   assert.throws(() => resolveCallableModel(records, 'gpt-6'), /Did you mean: openai\/gpt-6\?/);
-  assert.equal(resolveCallableModel(records, 'opus', { opus: 'anthropic/claude-opus-5-5' }).record.record_id, 'litellm:claude-opus-5-5');
+  assert.throws(() => resolveCallableModel(records, 'opus'), /use the full provider\/model id/);
 });
 
 test('an unlisted model of a routed provider uses that provider\'s route', () => {

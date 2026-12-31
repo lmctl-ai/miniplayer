@@ -235,15 +235,7 @@ async function loadCatalogInternal(options = {}) {
   const fetchImpl = options.fetchImpl || globalThis.fetch;
   const now = options.now ?? Date.now();
 
-  let ttlMs = DEFAULT_TTL_MS;
-  if (options.ttlMs !== undefined) {
-    ttlMs = options.ttlMs;
-  } else if (env.MINIPLAYER_PRICE_TTL !== undefined && env.MINIPLAYER_PRICE_TTL !== '') {
-    const sec = Number(env.MINIPLAYER_PRICE_TTL);
-    if (Number.isFinite(sec) && sec >= 0) {
-      ttlMs = sec * 1000;
-    }
-  }
+  const ttlMs = options.ttlMs ?? catalogTtlMs(env);
 
   // An explicit cacheDir names the one cache to use.
   const shared = options.cacheDir ? null : readLmctlCatalog(env, now, ttlMs);
@@ -262,6 +254,12 @@ async function loadCatalogInternal(options = {}) {
     now,
     ttlMs,
   });
+}
+
+export function catalogTtlMs(env = process.env) {
+  const value = env.MINIPLAYER_PRICE_TTL;
+  const seconds = value !== undefined && value !== '' ? Number(value) : NaN;
+  return Number.isFinite(seconds) && seconds >= 0 ? seconds * 1000 : DEFAULT_TTL_MS;
 }
 
 export function loadCatalog(options) {

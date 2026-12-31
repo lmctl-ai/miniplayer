@@ -1,5 +1,4 @@
 import { blockedModel, suggestModelIds } from './catalog.js';
-import { resolveAlias } from './config.js';
 import { MiniplayerError } from './errors.js';
 import { createProxyRecord, createRoutedPassthroughRecord, knownProviderRoutes, PROXY_PROVIDER } from './providers.js';
 import { mockRecord } from './mock.js';
@@ -7,7 +6,7 @@ import { mockRecord } from './mock.js';
 export class BlockedModelError extends MiniplayerError {}
 
 const PROXY_PREFIX = `${PROXY_PROVIDER}/`;
-export const blockedSelection = (records, id) => blockedModel(records, id.startsWith(PROXY_PREFIX) ? id.slice(PROXY_PREFIX.length) : id);
+const blockedSelection = (records, id) => blockedModel(records, id.startsWith(PROXY_PREFIX) ? id.slice(PROXY_PREFIX.length) : id);
 
 function blockedNotice(id, blocked, source) {
   const replacement = typeof blocked.replacement === 'string' && blocked.replacement
@@ -18,23 +17,20 @@ function blockedNotice(id, blocked, source) {
 }
 
 /** A selector is a full `provider/model` id: one lmprice lists, or any model of a provider it routes. */
-export function resolveCallableModel(records, selector, aliases = {}, { source, aliasSource } = {}) {
-  if (typeof selector !== 'string' || selector.length === 0) {
+export function resolveCallableModel(records, id, { source } = {}) {
+  if (typeof id !== 'string' || id.length === 0) {
     throw new MiniplayerError('A model id is required');
   }
 
-  const namedBlock = blockedSelection(records, selector);
-  const id = namedBlock ? selector : resolveAlias(selector, aliases);
-  const blocked = namedBlock ?? (id !== selector ? blockedSelection(records, id) : undefined);
-  const origin = id !== selector && aliasSource ? `alias "${selector}" in ${aliasSource}${source ? ` (selected from ${source})` : ''}` : source;
-  const notice = blocked ? blockedNotice(id, blocked, origin) : undefined;
+  const blocked = blockedSelection(records, id);
+  const notice = blocked ? blockedNotice(id, blocked, source) : undefined;
   const diagnostic = notice ? { notice } : {};
   const direct = mockRecord(id) ?? createProxyRecord(id, records);
   if (direct) return { record: direct, selector: id, passthrough: true, ...diagnostic };
-  const listed = records.find((record) => record?.miniplayer?.id === id);
-  if (listed) return { record: listed, selector: id, passthrough: false, ...diagnostic };
-  // An explicit tombstone takes precedence over routed-provider passthrough.
+  // A tombstone takes precedence even if another row still carries a direct route.
   if (notice) throw new BlockedModelError(notice);
+  const listed = records.find((record) => record?.miniplayer?.id === id);
+  if (listed) return { record: listed, selector: id, passthrough: false };
   const routed = createRoutedPassthroughRecord(id, records);
   if (routed) return { record: routed, selector: id, passthrough: true };
 

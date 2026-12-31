@@ -60,7 +60,10 @@ pass, 16 harder/ambiguous cases → qwen 14/16, deepseek 13/16, agreement 15/16 
 own 5-label `classify -m ollama/qwen2.5:14b` also live-verified (task-done / escalation correct).
 Operator independently got 3/3 on representative daemon cases.
 
-## miniplayer tie-in (2026-09-14)
+## Historical miniplayer tie-in (2026-09-14)
+
+The fixed default and config pool described below are superseded by the catalog-driven default in the README.
+Use `-m` to pin a specific local model.
 
 miniplayer has an `ollama` provider (openai-compatible, OLLAMA_HOST or localhost:11434, no key) with
 connectivity failover. Operator decision (landing in code): built-in default = `ollama/qwen2.5:14b`

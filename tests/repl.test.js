@@ -172,7 +172,10 @@ test('non-TTY stdin with no args behaves as run reading stdin', async () => {
   const io = scriptedIo(['piped stdin input'], { isTTY: false });
   const exitCode = await main([], io, {
     generate: async ({ prompt }) => `processed:${prompt}`,
-    loadCatalog: async () => [routed('ollama/test')],
+    env: { OPENAI_API_KEY: 'fixture-key' },
+    loadCatalog: async () => [routed('openai/test', {
+      capabilities: { supports_function_calling: true }, pricing: { input_per_1m_tokens: 1, output_per_1m_tokens: 1 },
+    })],
     loadConfig: async () => ({}),
   });
 

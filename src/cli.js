@@ -25,7 +25,7 @@ export const HELP = `Usage:
   miniplayer --version
   miniplayer --help
 
-Prompts and classification input default to stdin. Without -m, a configured or built-in pool is used.
+Prompts and classification input default to stdin. Without -m, use the saved model or choose from the current catalog.
 A model id is always <provider>/<model>. Export the provider's key; "miniplayer providers" shows which one.
 chat and acp can read, edit and write files and run commands. Permission levels: read-only, workspace, full (default).
 chat, acp and run also take --system <text> or --system-file <path>, which replaces the whole system prompt.
@@ -287,7 +287,6 @@ async function runCommand(args, io, runtime, preloadedPrompt) {
 async function chatCommand(args, io, runtime) {
   const options = parseChatArgs(args);
   const transcript = openTranscript(options.session ?? 'new', runtime);
-  runtime.info = (message) => io.stderr.write(`${message}\n`);
   const agent = await createAgent(options, transcript, runtime, {
     // Nobody is timing an interactive turn; Ctrl-C ends it.
     timeoutMs: 0, contextFiles: options.contextFiles, permissions: options.permissions, tools: options.tools,
@@ -478,7 +477,8 @@ export async function execute(args, io, dependencies = {}) {
     loadConfig: dependencies.loadConfig ?? loadConfig,
     loadCatalog: dependencies.loadCatalog ?? ((opts) => loadCatalog({ env, ...opts })),
     generate: dependencies.generate ?? generateStep,
-    random: dependencies.random ?? Math.random,
+    fetch: dependencies.fetch,
+    info: (message) => io.stderr.write(`${message}\n`),
     env,
     debug: env.MINIPLAYER_DEBUG
       ? (message) => io.stderr.write(`debug: ${message}\n`)

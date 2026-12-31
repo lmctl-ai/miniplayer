@@ -1,17 +1,19 @@
 // One conversation: every command that talks to a model goes through Agent.turn(). It makes one model step at a
 // time, writes each message to the transcript before acting on it, and is the only place that runs tools.
 import { NOTES_PROMPT, NOTES_SYSTEM_PROMPT, compactionLimits, contextTokens, contextWindow, conversation, findCut, summarize } from './compaction.js';
-import { configPath } from './config.js';
+import { catalogTtlMs } from './catalog.js';
+import { configPath, obsoleteModelConfigNotice } from './config.js';
 import { loadContextFiles, loadMemoryIndex, promptSections } from './context.js';
 import { MiniplayerError } from './errors.js';
 import { assistantMessage, contextEntries, currentSystem, failedAssistantMessage, modelRef, systemPatch, toModelMessages } from './messages.js';
 import { writeSessionNotes } from './notes.js';
 import { createPolicy } from './permissions.js';
 import { isMockRecord } from './mock.js';
-import { createExecutionPlan, generateFromSelection } from './pool.js';
+import { generateFromPool } from './pool.js';
 import { generateStep } from './providers.js';
 import { createRedactor } from './redact.js';
-import { blockedSelection } from './selector.js';
+import { BlockedModelError, resolveCallableModel } from './selector.js';
+import { catalogPool } from './selection.js';
 import { createTools, toolArguments } from './tools/index.js';
 import { resolveToolPath } from './tools/paths.js';
 import { MAX_BYTES } from './tools/truncate.js';
@@ -23,7 +25,7 @@ export const isMockId = (id) => typeof id === 'string' && id.startsWith('mock/')
 export class Agent {
   /**
    * `system` replaces the whole prompt. `tools: false` means none are declared and tool history is sent as text.
-   * `loadRecords` is called once, at the first turn.
+   * `loadRecords` is called on the first turn and again when the catalog TTL expires.
    */
   constructor({ runtime, config = {}, loadRecords, transcript, selector, system, bare = false, tools = !bare, permissions, contextFiles, timeoutMs, onModelNotice }) {
     Object.assign(this, { runtime, config, loadRecords, transcript, selector, system, bare, permissions, contextFiles, timeoutMs, onModelNotice });
@@ -53,28 +55,40 @@ export class Agent {
   }
 
   async loadCatalog() {
-    this.records ??= await this.loadRecords();
-    this.redact ??= createRedactor({ records: this.records, config: this.config, env: this.runtime.env });
+    if (!this.records || Date.now() >= this.catalogExpiresAt) {
+      this.records = await this.loadRecords();
+      this.catalogExpiresAt = Date.now() + catalogTtlMs(this.runtime.env);
+      this.redact = createRedactor({ records: this.records, config: this.config, env: this.runtime.env });
+    }
+    const notice = obsoleteModelConfigNotice(this.config, this.runtime.env);
+    if (notice && !this.runtime.warnedObsoleteModelConfig) {
+      this.runtime.warnedObsoleteModelConfig = true;
+      this.emitNotice(notice);
+    }
   }
 
   async runTurn(text, signal, onEvent) {
-    const plan = this.plan();
-    // Without a usable model this throws the reason, before anything is written.
-    if (plan.candidates.length === 0) await this.select(plan);
-    let { record } = plan.candidates[0];
+    // Without a usable model this throws before anything is written.
+    const candidates = await this.selectModels(signal);
+    let { record } = candidates[0];
+    const automatic = this.selector === undefined && this.transcript.lastModel === undefined;
     await this.loadContext();
     this.syncSystem(record);
     this.transcript.appendMessage({ role: 'user', content: [{ type: 'text', text }] });
     this.compactionFailed = false;
     const maxSteps = this.config.maxSteps ?? DEFAULT_MAX_STEPS;
     for (let step = 0; step < maxSteps; step += 1) {
-      await this.compactIfNeeded(record, plan, signal);
+      await this.compactIfNeeded(record, signal);
       const startedAt = Date.now();
       let result;
-      const request = (input) => { record = input.record; return this.request(record, text, signal); };
       try {
-        // Another pool model may take over only while nothing of this turn has happened yet.
-        result = step === 0 ? await this.select(plan, request, signal) : await request({ record });
+        result = step === 0 && automatic
+          ? await generateFromPool(candidates, candidate => {
+            record = candidate.record;
+            this.runtime.info?.(`model: ${this.redact(candidate.selector)}`);
+            return this.request(record, text, signal);
+          }, { signal, debug: this.runtime.debug })
+          : await this.request(record, text, signal);
         signal?.throwIfAborted();
       } catch (error) {
         const message = this.redact(String(error?.message ?? error));
@@ -108,35 +122,36 @@ export class Agent {
 
   // ---- model selection --------------------------------------------------------------------------
 
-  /** -m, else the model this session last used (with the rest of its pool behind it), else the configured selection. */
-  plan() {
-    const options = { config: this.config, records: this.records, env: this.runtime.env, random: this.runtime.random, redact: this.redact };
-    const last = this.transcript.lastModel;
-    if (this.selector !== undefined || last === undefined) return createExecutionPlan({ ...options, explicitSelector: this.selector });
-    const sessionSelection = { ...options, explicitSelector: last, explicitSource: `session "${this.transcript.id}"` };
-    if (blockedSelection(this.records, last)) return createExecutionPlan(sessionSelection);
-    const plan = createExecutionPlan(options);
-    const isLast = ({ resolvedSelector }) => resolvedSelector === last;
-    if (!plan.pool || !plan.candidates.some(isLast)) return createExecutionPlan(sessionSelection);
-    return { ...plan, candidates: [...plan.candidates.filter(isLast), ...plan.candidates.filter((candidate) => !isLast(candidate))] };
+  /** An explicit option overrides the saved model; otherwise only a new session chooses from the catalog. */
+  async selectModels(signal) {
+    const id = this.selector ?? this.transcript.lastModel;
+    if (id === undefined) {
+      const candidates = await catalogPool(this.records, { config: this.config, env: this.runtime.env, fetchImpl: this.runtime.fetch, signal });
+      if (candidates.length) return candidates;
+      throw new MiniplayerError('No usable catalog model. Specify -m/--model, or check credentials and local models with miniplayer models --routed.');
+    }
+    const source = this.selector !== undefined ? 'the -m/--model option' : `session "${this.transcript.id}"`;
+    let selection;
+    try {
+      selection = resolveCallableModel(this.records, id, { source });
+    } catch (error) {
+      if (error instanceof BlockedModelError) error.message = this.redact(error.message);
+      throw error;
+    }
+    const { selector, record, notice } = selection;
+    const key = `blocked:${selector}`;
+    if (notice && !this.warned.has(key)) {
+      this.warned.add(key);
+      this.emitNotice(notice);
+    }
+    this.runtime.debug?.(`using model "${selector}"`);
+    return [{ record, selector }];
   }
 
-  modelNotice(notice, selector) {
-    const key = `blocked:${selector}`;
-    if (!notice || this.warned.has(key)) return;
-    this.warned.add(key);
+  emitNotice(notice) {
     const message = this.redact(notice);
     this.runtime.warn?.(message);
     this.onModelNotice?.(message);
-  }
-
-  select(plan, generate, signal) {
-    for (const candidate of plan.candidates) this.modelNotice(candidate.notice, candidate.resolvedSelector);
-    for (const skipped of plan.skipped) {
-      if (skipped.blocked && plan.candidates.length) this.modelNotice(skipped.reason, skipped.selector);
-      else this.modelNotice(skipped.notice, skipped.resolvedSelector);
-    }
-    return generateFromSelection({ plan, generate, signal, debug: this.runtime.debug, warn: this.runtime.warn });
   }
 
   // ---- requests ---------------------------------------------------------------------------------
@@ -253,13 +268,13 @@ export class Agent {
     return contextTokens(this.items(), text.length + JSON.stringify(tools).length);
   }
 
-  async compactIfNeeded(record, plan, signal) {
+  async compactIfNeeded(record, signal) {
     const { id } = modelRef(record);
     const window = contextWindow(id, record, this.config);
     const { threshold, keep } = compactionLimits(window, this.config.compact);
     const items = this.items();
     if (this.compactionFailed || this.contextSize(record) <= threshold) return;
-    await this.compact({ record, items, cut: findCut(items, keep), window, plan, signal });
+    await this.compact({ record, items, cut: findCut(items, keep), window, signal });
   }
 
   /** For /compact: keep only the last turn, however small the session is. */
@@ -268,28 +283,24 @@ export class Agent {
     await this.loadCatalog();
     const release = await this.transcript.lock();
     try {
-      const plan = this.plan();
+      const [{ record }] = await this.selectModels(signal);
       await this.loadContext();
       const items = this.items();
       const cut = findCut(items, 1, { wholeTurns: true });
       if (cut < 0) return false;
-      const { record } = plan.candidates[0];
-      return await this.compact({ record, items, cut, window: contextWindow(modelRef(record).id, record, this.config), plan, signal });
+      return await this.compact({ record, items, cut, window: contextWindow(modelRef(record).id, record, this.config), signal });
     } finally { release(); }
   }
 
-  async compact({ record: current, items, cut, window, plan, signal }) {
+  async compact({ record: current, items, cut, window, signal }) {
     if (cut < 0) return false;
     const path = this.transcript.activePath();
     const previous = path.findLast((entry) => entry.type === 'compaction');
     const ask = async ({ system, prompt }) => {
-      let used;
+      signal?.throwIfAborted();
       const startedAt = Date.now();
-      const result = await this.select(plan, ({ record }) => {
-        used = record;
-        return this.generate({ record, prompt, system, messages: [{ role: 'user', content: prompt }], tools: [], signal });
-      }, signal);
-      return assistantMessage(result, used, startedAt);
+      const result = await this.generate({ record: current, prompt, system, messages: [{ role: 'user', content: prompt }], tools: [], signal });
+      return assistantMessage(result, current, startedAt);
     };
     const tokensBefore = this.contextSize(current);
     try {

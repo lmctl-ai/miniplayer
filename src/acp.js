@@ -54,9 +54,9 @@ export class AcpAgent {
   toolResult(sessionId, { toolCallId, status, text }) {
     this.update(sessionId, { sessionUpdate: 'tool_call_update', toolCallId, status, content: [{ type: 'content', content: { type: 'text', text } }] });
   }
-  /** One catalog per connection; a failed load is tried again at the next prompt. */
+  /** Share in-flight catalog loads; each agent refreshes at the catalog TTL. */
   records() {
-    this.catalog ??= this.runtime.loadCatalog().catch(error => { this.catalog = null; throw error; });
+    this.catalog ??= this.runtime.loadCatalog().finally(() => { this.catalog = null; });
     return this.catalog;
   }
   async open(transcript) {

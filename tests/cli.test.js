@@ -13,7 +13,7 @@ import { MiniplayerError } from '../src/errors.js';
 import { main } from '../src/index.js';
 
 const catalogPath = fileURLToPath(new URL('./fixtures/catalog.json', import.meta.url));
-const configPath = fileURLToPath(new URL('./fixtures/config-pool.json', import.meta.url));
+const configPath = fileURLToPath(new URL('./fixtures/config-empty.json', import.meta.url));
 
 function memoryIo(input = '') {
   let stdout = '';
@@ -54,8 +54,8 @@ test('models uses the injected catalog loader', async () => {
 test('invalid classification exits 2 through main with empty stdout', async () => {
   const io = memoryIo('team response');
   const records = await loadCatalog(catalogPath);
-  const exitCode = await main(['classify'], io, {
-    loadConfig: async () => ({ pool: ['openrouter/vendor/fast'] }),
+  const exitCode = await main(['classify', '-m', 'openrouter/vendor/fast'], io, {
+    loadConfig: async () => ({}),
     loadCatalog: async () => records,
     env: { OPENROUTER_API_KEY: 'key' },
     generate: async () => 'garbage',
@@ -113,7 +113,7 @@ test('injected MINIPLAYER_CONFIG wins over the ambient process environment', asy
   const previous = process.env.MINIPLAYER_CONFIG;
   process.env.MINIPLAYER_CONFIG = '/definitely/not/the/injected/config.json';
   try {
-    const exitCode = await main(['run', 'hello'], io, {
+    const exitCode = await main(['run', '-m', 'openrouter/vendor/fast', 'hello'], io, {
       loadCatalog: async () => records,
       env: { MINIPLAYER_CONFIG: configPath, OPENROUTER_API_KEY: 'key' },
       generate: async () => 'ok',
@@ -134,12 +134,12 @@ test('ambient MINIPLAYER_CONFIG does not leak when injected env omits it', async
   const previous = process.env.MINIPLAYER_CONFIG;
   process.env.MINIPLAYER_CONFIG = '/ambient/path/that/must/not/leak.json';
   try {
-    const exitCode = await main(['run', 'hello'], io, {
+    const exitCode = await main(['run', '-m', 'openrouter/vendor/fast', 'hello'], io, {
       loadConfig: async (filePath, env) => {
         assert.equal(filePath, undefined);
         assert.equal(env, injectedEnv);
         assert.equal(env.MINIPLAYER_CONFIG, undefined);
-        return { pool: ['openrouter/vendor/fast'] };
+        return {};
       },
       loadCatalog: async () => records,
       env: injectedEnv,

@@ -29,13 +29,6 @@ test('an explicit empty config preserves built-in defaults', async () => {
   assert.deepEqual(await loadConfig(fixture('config-empty.json')), {});
 });
 
-test('poolOrdered must be boolean when configured', async () => {
-  await assert.rejects(
-    loadConfig(fixture('config-ordered-invalid.json')),
-    /field "poolOrdered" must be a boolean/,
-  );
-});
-
 test('request timeout uses environment precedence and defaults to 60 seconds', () => {
   assert.equal(resolveRequestTimeoutMs({}, {}), DEFAULT_REQUEST_TIMEOUT_MS);
   assert.equal(resolveRequestTimeoutMs({ requestTimeoutMs: 45_000 }, {}), 45_000);
