@@ -7,11 +7,12 @@ summary: Automatic selection falls back to llmproxy/<provider>/<model> defaults 
 
 ## Decisions
 
-- In `catalogPool` (`src/selection.js`), direct provider keys win first, unchanged. Only when no marked, usable catalog
-  default has a usable key of its own and both proxy settings are configured (`LLMPROXY_URL` or
-  `provider.llmproxy.baseURL`, plus `LLMPROXY_KEY` or `provider.llmproxy.apiKey`) are the catalog's marked defaults
-  wrapped via `createProxyRecord` as `llmproxy/<provider>/<model>`, keeping their catalog prices and capabilities and
-  skipping providers `llmproxy` does not route.
+- In `catalogPool` (`src/selection.js`), environment keys come first, config `provider.<p>.apiKey` fallbacks apply only
+  when no default has an environment key, and an installed local keyless model also takes precedence over paid proxy
+  defaults. Only when there is neither an own-key default nor a local candidate and both proxy settings are configured
+  (`LLMPROXY_URL` or `provider.llmproxy.baseURL`, plus `LLMPROXY_KEY` or `provider.llmproxy.apiKey`) are the catalog's
+  marked defaults wrapped via `createProxyRecord` as `llmproxy/<provider>/<model>`, keeping their catalog prices and
+  capabilities and skipping providers `llmproxy` does not route.
 - Direct routes and `llmproxy` never share keys in either direction (`catalogRoute` also rejects records claiming
   `llmproxy` or `LLMPROXY_KEY`).
 - The selected `llmproxy/<provider>/<model>` id is printed to stderr (`model: ...`) and stored in `model_change`

@@ -105,12 +105,13 @@ The route alone decides the SDK (`anthropic`, `openai`, `google` or `openai-comp
 key env var, so miniplayer needs no provider table of its own.
 
 Without `-m` or a saved model, miniplayer tries lmprice's marked defaults (`miniplayer.default: true`) in order
-of combined input and output price, with unknown prices last. Keyed routes need their key.
+of combined input and output price, with unknown prices last. Environment keys go first; config `provider.<name>.apiKey`
+fallbacks are used only when no default has an environment key.
 Blocked models are skipped, and defaults known not to support tools are only used when no tools are sent.
 A keyless local server uses its marked default if installed, or its sole listed model if there is exactly one.
-If no catalog default has a usable key of its own and both `llmproxy` settings are present (`LLMPROXY_URL` and
-`LLMPROXY_KEY`, or `provider.llmproxy` in the config), miniplayer tries the catalog's supported defaults through
-`llmproxy` as `llmproxy/<provider>/<model>` in the same price order. An own provider key always goes first.
+If there is neither an own-key default nor an installed local model, and both `llmproxy` settings are present
+(`LLMPROXY_URL` and `LLMPROXY_KEY`, or `provider.llmproxy` in the config), miniplayer tries the catalog's supported
+defaults through `llmproxy` as `llmproxy/<provider>/<model>` in the same price order.
 If the catalog has no default marks or none can be used, specify `-m`; see `miniplayer models --routed`.
 
 Miniplayer prints each automatically attempted model to stderr. Before the first model step succeeds, automatic

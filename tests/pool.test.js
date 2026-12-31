@@ -256,6 +256,51 @@ test('an own provider key goes first even when a cheaper default could go throug
   }
 });
 
+test('environment provider keys win over cheaper config apiKey fallbacks', async () => {
+  const config = {
+    provider: {
+      openai: { apiKey: 'cfg-cheaper-o' },
+      anthropic: { apiKey: 'cfg-a' },
+      llmproxy: { baseURL: 'https://proxy.example', apiKey: 'proxy-k' },
+    },
+  };
+  const withEnvKey = await catalogPool(records, {
+    config, env: { ANTHROPIC_API_KEY: 'env-a' }, fetchImpl: noFetch,
+  });
+  assert.deepEqual(selected(withEnvKey), ['anthropic/fixture-b']);
+
+  const configOnly = await catalogPool(records, { config, env: {}, fetchImpl: noFetch });
+  assert.deepEqual(selected(configOnly), ['openai/fixture-a', 'anthropic/fixture-b']);
+});
+
+test('an installed local model wins over paid llmproxy defaults', async () => {
+  const fallbackRoute = routed('ollama/unmarked');
+  const localDefault = priced('ollama/preferred', 0, 0);
+  const proxyEnv = { LLMPROXY_URL: 'https://proxy.example', LLMPROXY_KEY: 'proxy-k' };
+  for (const [rows, installed, expected] of [
+    [[fallbackRoute, ...records], ['other:tag'], ['ollama/other:tag']],
+    [[fallbackRoute, localDefault, ...records], ['other:tag', 'preferred:latest'], ['ollama/preferred']],
+  ]) {
+    const pool = await catalogPool(rows, {
+      env: proxyEnv,
+      fetchImpl: async () => Response.json({ data: installed.map((id) => ({ id })) }),
+    });
+    assert.deepEqual(selected(pool), expected);
+  }
+
+  const io = memoryIo();
+  const seen = [];
+  assert.equal(await main(['run', 'hello'], io, {
+    env: proxyEnv,
+    loadConfig: async () => ({}),
+    loadCatalog: async () => [fallbackRoute, ...records],
+    fetch: async () => Response.json({ data: [{ id: 'other:tag' }] }),
+    generate: async ({ record }) => { seen.push(record.miniplayer.id); return 'local ok'; },
+  }), 0);
+  assert.deepEqual(seen, ['ollama/other:tag']);
+  assert.deepEqual(io.output(), { stdout: 'local ok', stderr: 'model: ollama/other:tag\n' });
+});
+
 test('HTTP 403 fails over only for llmproxy candidates with a next option, and HTTP 402 never fails over', () => {
   assert.equal(isFailoverError({ statusCode: 403 }, { hasNext: true, proxy: false }), false);
   assert.equal(isFailoverError({ statusCode: 403 }, { hasNext: true, proxy: true }), true);

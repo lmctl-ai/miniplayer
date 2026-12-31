@@ -48,7 +48,8 @@ export async function catalogPool(records, { config = {}, env = process.env, fet
   const usable = record => !blocked.has(record.miniplayer.id)
     && !(requireTools && record.capabilities?.supports_function_calling === false);
   const proxyReady = hasProxyCredentials(config, env);
-  const candidates = [];
+  const envCandidates = [];
+  const configCandidates = [];
   const proxied = [];
   const locals = new Map();
   const listed = new Map();
@@ -60,7 +61,8 @@ export async function catalogPool(records, { config = {}, env = process.env, fet
     try { route = resolveProviderRoute(record, config, env); } catch { continue; }
     if (route.requiresApiKey) {
       if (!isDefault(record) || !usable(record)) continue;
-      if (route.apiKey) candidates.push(record);
+      if (route.envKey && env[route.envKey]) envCandidates.push(record);
+      else if (route.apiKey) configCandidates.push(record);
       else if (proxyReady) {
         const proxyRecord = proxyDefaultRecord(record);
         if (proxyRecord) proxied.push(proxyRecord);
@@ -87,7 +89,8 @@ export async function catalogPool(records, { config = {}, env = process.env, fet
     return passthrough && usable(singleton) ? { ...singleton, miniplayer: passthrough.miniplayer } : null;
   }));
   signal?.throwIfAborted();
-  const keyed = candidates.length ? candidates : proxied;
-  return [...keyed, ...local.filter(Boolean)].sort((a, b) => priceOf(a) - priceOf(b))
+  const ownKeyed = envCandidates.length ? envCandidates : configCandidates;
+  const direct = [...ownKeyed, ...local.filter(Boolean)];
+  return (direct.length ? direct : proxied).sort((a, b) => priceOf(a) - priceOf(b))
     .map(record => ({ record, selector: record.miniplayer.id }));
 }
