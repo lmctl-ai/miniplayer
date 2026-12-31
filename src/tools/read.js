@@ -7,6 +7,8 @@ const MAX_IMAGE_BASE64 = 4.5 * 1024 * 1024;
 const INLINE_IMAGE_SIDE = 1600;
 // Bound the work of decoding untrusted images, including highly compressed inputs.
 const MAX_DECODE_PIXELS = 32_000_000;
+// Phone cameras write JPEGs of 48 to 50 megapixels.
+const MAX_DECODE_JPEG_PIXELS = 52_000_000;
 const MAX_DECODE_BYTES = 64 * 1024 * 1024;
 // A provider that refuses an image refuses every later request of the session too. Anthropic takes at most 8000 pixels a
 // side, OpenAI 30000 patches of 32 pixels.
@@ -22,6 +24,13 @@ export function imageType(bytes) {
   if (ascii(0, 'RIFF') && ascii(8, 'WEBP')) return 'image/webp';
   // The file size in the header, one colour plane.
   if (ascii(0, 'BM') && bytes.length >= 30 && bytes.readUInt32LE(14) >= 40 && bytes.readUInt32LE(14) <= 124 && bytes.readUInt16LE(26) === 1) return 'image/bmp';
+  // An ISO media file: phones write HEIC, cameras and browsers AVIF. Neither can be decoded here or sent to a model.
+  // The first box is far below 64 KB, so its size starts with two zero bytes; text does not.
+  if (ascii(0, '\0\0') && ascii(4, 'ftyp')) {
+    const brand = bytes.toString('latin1', 8, 12);
+    if (['avif', 'avis'].includes(brand)) return 'image/avif';
+    if (['heic', 'heix', 'heim', 'heis', 'hevc', 'hevx', 'mif1', 'msf1'].includes(brand)) return 'image/heic';
+  }
   return null;
 }
 
@@ -69,7 +78,7 @@ function encodePreview(image, opaque) {
 }
 
 async function previewImage(bytes, mimeType, width, height) {
-  if (width <= 0 || height <= 0 || width * height > MAX_DECODE_PIXELS || bytes.length > MAX_DECODE_BYTES) return null;
+  if (width <= 0 || height <= 0 || width * height > (mimeType === 'image/jpeg' ? MAX_DECODE_JPEG_PIXELS : MAX_DECODE_PIXELS) || bytes.length > MAX_DECODE_BYTES) return null;
   try {
     // This entry point embeds its WASM, so standalone Bun builds need no sidecar file.
     const { PhotonImage, resize, SamplingFilter } = await import('@cf-wasm/photon/node');
@@ -104,6 +113,9 @@ async function readImage(path, mimeType, shown) {
   const note = `Read image file ${shown} [${mimeType}]`;
   const attached = (text, data, mimeType) => ({ content: [{ type: 'text', text }, { type: 'image', data, mimeType }] });
   const omitted = (why) => ({ content: [{ type: 'text', text: `${note}\n[Image omitted: ${why}]` }] });
+  if (mimeType === 'image/heic' || mimeType === 'image/avif') {
+    return omitted('models do not take this format. Use bash to convert it to JPEG, for example with magick, heif-convert, ffmpeg or (macOS) sips, and read that.');
+  }
   const bytes = await readFile(path);
   const [width, height] = imageSize(bytes, mimeType) ?? [0, 0];
   const bmp = mimeType === 'image/bmp';

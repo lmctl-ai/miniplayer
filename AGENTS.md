@@ -37,6 +37,7 @@ Project knowledge lives in `durable-memory/`. Start at `durable-memory/index.md`
    `read` previews images at up to 1600 pixels on the longest side, noting both display sizes and honoring JPEG EXIF orientation.
    It never upscales, converts BMP, and uses the smaller of PNG or JPEG for opaque previews and PNG for transparency.
    If a preview cannot be made, the original attachment rules still apply.
+   HEIC and AVIF are recognized and refused with a note on converting them, never shown as text.
 6. **Permissions** (`src/permissions.js`): decided from the user's config and flags, never by asking, never from the project
    directory. Default `full`. The path that was checked is the path the tool opens. It is a policy, not a sandbox.
 7. **Transcript** (`src/transcript.js`, `src/messages.js`): pi's session format, version 3, append-only JSONL. Files must stay

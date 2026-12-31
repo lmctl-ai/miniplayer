@@ -328,3 +328,25 @@ test('bash returns although a background process keeps the pipes open', { skip: 
   const { text } = setup(t);
   assert.equal(await text('bash', { command: 'sleep 6 & echo done' }), 'done');
 });
+
+test('read: a 48 megapixel phone photo is resized', async (t) => {
+  const { run, file } = setup(t);
+  const photo = new PhotonImage(new Uint8Array(8064 * 6048 * 4).fill(255), 8064, 6048);
+  file('phone.jpg', photo.get_bytes_jpeg(80));
+  photo.free();
+  const { content: [note, image] } = await run('read', { path: 'phone.jpg' });
+  assert.match(note.text, /Resized from 8064x6048 to 1600x1200 pixels/);
+  assert.deepEqual(imageSize(Buffer.from(image.data, 'base64'), image.mimeType), [1600, 1200]);
+});
+
+test('read: HEIC and AVIF are named, not shown as text', async (t) => {
+  const { run, file } = setup(t);
+  for (const [brand, type] of [['heic', 'heic'], ['mif1', 'heic'], ['avif', 'avif']]) {
+    file(`photo.${brand}`, Buffer.concat([Buffer.from(`\0\0\0\x18ftyp${brand}\0\0\0\0`, 'latin1'), Buffer.alloc(5000, 0xd7)]));
+    const { content } = await run('read', { path: `photo.${brand}` });
+    assert.equal(content.length, 1);
+    assert.match(content[0].text, new RegExp(`\\[image/${type}\\]\\n\\[Image omitted: .*convert it to JPEG`));
+  }
+  file('notes.txt', 'the ftypheic box');
+  assert.equal((await run('read', { path: 'notes.txt' })).content[0].text, 'the ftypheic box');
+});

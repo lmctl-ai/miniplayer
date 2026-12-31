@@ -203,6 +203,7 @@ is needed. Previews use the smaller of PNG and JPEG for opaque images, and PNG f
 A preview is a still image, not an animation. JPEG previews honor EXIF orientation. The tool reports
 both display sizes so you can crop the original with `bash` and read the crop for more detail.
 If the preview cannot be made or is too large to attach, the original image rules and limits still apply.
+JPEG photos of up to 52 megapixels are resized. HEIC and AVIF cannot be attached: the model is told to convert them first.
 
 A failed or refused call is an error result for the model, and the turn goes on. A turn ends after 100 model steps
 (`maxSteps`). `--no-tools` turns all tools off. A model whose catalog entry says it cannot call tools runs without
