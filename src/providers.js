@@ -224,6 +224,8 @@ export async function generateStep({
     controller.signal.throwIfAborted();
     const result = await callGenerateText({
       model: createModel(record, config, env),
+      // The SDK also retries some failures that can occur after sending. Only the pool may fail over.
+      maxRetries: 0,
       messages: record.miniplayer.sdk === 'anthropic' ? markForCache(messages, tools) : messages,
       ...(system !== undefined ? { system } : {}),
       ...(tools.length ? { tools: Object.fromEntries(tools.map(({ name, description, parameters }) => [name, tool({ description, inputSchema: jsonSchema(parameters) })])) } : {}),

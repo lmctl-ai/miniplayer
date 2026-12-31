@@ -33,16 +33,19 @@ async function localModels(baseURL, fetchImpl, signal) {
 }
 
 /** Choose one cheap, current catalog model per available provider; no guessed IDs. */
-export async function catalogPool(records, { config = {}, env = process.env, fetchImpl = globalThis.fetch, signal, now = Date.now() } = {}) {
+export async function catalogPool(records, { config = {}, env = process.env, fetchImpl = globalThis.fetch, signal, now = Date.now(), requireTools = true } = {}) {
   const blocked = blockedModelIds(records);
   const local = new Map();
   const candidates = await Promise.all(records.map(async record => {
     const spec = record.miniplayer;
     if (!spec?.id || record.mode !== 'chat' || blocked.has(spec.id) || Date.parse(record.deprecation_date) <= now
-      || record.capabilities?.supports_function_calling !== true || !Number.isFinite(priceOf(record))) return null;
+      || (requireTools && record.capabilities?.supports_function_calling !== true) || !Number.isFinite(priceOf(record))) return null;
     let route;
     try { route = resolveProviderRoute(record, config, env); } catch { return null; }
-    if (route.requiresApiKey) return spec.key_env && env[spec.key_env] ? record : null;
+    if (route.requiresApiKey) {
+      const { input_per_1m_tokens: input, output_per_1m_tokens: output } = record.pricing;
+      return spec.key_env && env[spec.key_env] && input > 0 && output > 0 ? record : null;
+    }
     if (route.kind !== 'openai-compatible' || !route.baseURL) return null;
     if (!local.has(route.baseURL)) local.set(route.baseURL, localModels(route.baseURL, fetchImpl, signal));
     const installed = await local.get(route.baseURL);

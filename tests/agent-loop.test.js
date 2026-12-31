@@ -143,7 +143,7 @@ const busy = () => { throw Object.assign(new Error('rate limited'), { statusCode
 const pool = {
   selector: undefined, env: { OPENAI_API_KEY: 'fixture', ANTHROPIC_API_KEY: 'fixture' },
   records: ['openai/a', 'anthropic/b'].map((id, index) => routed(id, {
-    pricing: { input_per_1m_tokens: index, output_per_1m_tokens: 0 }, capabilities: { supports_function_calling: true },
+    pricing: { input_per_1m_tokens: index + 1, output_per_1m_tokens: 1 }, capabilities: { supports_function_calling: true },
   })),
 };
 

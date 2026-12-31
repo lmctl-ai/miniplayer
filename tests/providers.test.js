@@ -35,7 +35,7 @@ test('a model step passes a finite AbortSignal to the AI SDK call', async () => 
   assert.equal(result.text, 'ok');
 });
 
-test('a step sends definitions the SDK cannot run, and never stores OpenAI responses', async () => {
+test('a step disables SDK retries, sends inert tool definitions, and never stores OpenAI responses', async () => {
   const seen = [];
   const step = (id, extra) => generateStep({
     record: routed(id), config: {}, env: { OPENAI_API_KEY: 'k', OPENROUTER_API_KEY: 'k' }, messages: [], timeoutMs: 0,
@@ -50,6 +50,7 @@ test('a step sends definitions the SDK cannot run, and never stores OpenAI respo
   assert.equal(seen[1].maxOutputTokens, undefined);
   await step('anthropic/new', { record: routed('anthropic/new', { context_window: { output_tokens: 9000 } }), env: { ANTHROPIC_API_KEY: 'k' } });
   assert.equal(seen[2].maxOutputTokens, 9000);
+  assert.deepEqual(seen.map(call => call.maxRetries), [0, 0, 0]);
 });
 
 test('a redirect fails instead of taking the key to another host', async (t) => {

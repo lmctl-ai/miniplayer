@@ -87,7 +87,7 @@ export class Agent {
             record = candidate.record;
             this.runtime.info?.(`model: ${this.redact(candidate.selector)}`);
             return this.request(record, text, signal);
-          }, { signal, debug: this.runtime.debug })
+          }, { signal, debug: message => this.runtime.debug?.(this.redact(message)) })
           : await this.request(record, text, signal);
         signal?.throwIfAborted();
       } catch (error) {
@@ -126,7 +126,10 @@ export class Agent {
   async selectModels(signal) {
     const id = this.selector ?? this.transcript.lastModel;
     if (id === undefined) {
-      const candidates = await catalogPool(this.records, { config: this.config, env: this.runtime.env, fetchImpl: this.runtime.fetch, signal });
+      const candidates = await catalogPool(this.records, {
+        config: this.config, env: this.runtime.env, fetchImpl: this.runtime.fetch, signal,
+        requireTools: this.tools.some(tool => this.policy.allowed(tool.name)),
+      });
       if (candidates.length) return candidates;
       throw new MiniplayerError('No usable catalog model. Specify -m/--model, or check credentials and local models with miniplayer models --routed.');
     }
