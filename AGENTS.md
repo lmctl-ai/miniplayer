@@ -34,8 +34,9 @@ Project knowledge lives in `durable-memory/`. Start at `durable-memory/index.md`
 5. **Tools** (`src/tools/`, `src/external-tools.js`): `read`, `bash`, `edit`, `write`, plus configured external commands. A tool is
    `{name, description, parameters, snippet, guidelines, prepare?, execute}` and knows nothing about permissions. Errors are
    results for the model. A model with `supports_function_calling === false` runs tool-free with a warning.
-   `read` attaches images at up to 1600 pixels on the longest side when it can make a PNG preview, noting both sizes.
-   It never upscales, converts BMP to PNG, and falls back to the original attachment rules on preview failure.
+   `read` previews images at up to 1600 pixels on the longest side, noting both display sizes and honoring JPEG EXIF orientation.
+   It never upscales, converts BMP, and uses the smaller of PNG or JPEG for opaque previews and PNG for transparency.
+   If a preview cannot be made, the original attachment rules still apply.
 6. **Permissions** (`src/permissions.js`): decided from the user's config and flags, never by asking, never from the project
    directory. Default `full`. The path that was checked is the path the tool opens. It is a policy, not a sandbox.
 7. **Transcript** (`src/transcript.js`, `src/messages.js`): pi's session format, version 3, append-only JSONL. Files must stay

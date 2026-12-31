@@ -1,5 +1,6 @@
 import { open, readFile } from 'node:fs/promises';
 
+import { jpegOrientation, orientPixels } from './exif-orientation.js';
 import { MAX_BYTES, MAX_LINES, formatSize, headLines } from './truncate.js';
 
 const MAX_IMAGE_BASE64 = 4.5 * 1024 * 1024;
@@ -47,23 +48,52 @@ export function imageSize(bytes, type) {
   return null;
 }
 
-async function previewImage(bytes, width, height) {
+function isOpaque(pixels) {
+  for (let i = 3; i < pixels.length; i += 4) if (pixels[i] !== 255) return false;
+  return true;
+}
+
+function encodePreview(image, opaque) {
+  const png = image.get_bytes();
+  let data = png;
+  let mimeType = 'image/png';
+  const maxBytes = MAX_IMAGE_BASE64 * 3 / 4;
+  if (opaque) {
+    try {
+      let jpeg = image.get_bytes_jpeg(85);
+      if (Math.min(png.length, jpeg.length) > maxBytes) jpeg = image.get_bytes_jpeg(60);
+      if (jpeg.length < png.length) { data = jpeg; mimeType = 'image/jpeg'; }
+    } catch { /* The PNG may still fit. */ }
+  }
+  return data.length <= maxBytes ? { data: Buffer.from(data).toString('base64'), mimeType } : null;
+}
+
+async function previewImage(bytes, mimeType, width, height) {
   if (width <= 0 || height <= 0 || width * height > MAX_DECODE_PIXELS || bytes.length > MAX_DECODE_BYTES) return null;
   try {
     // This entry point embeds its WASM, so standalone Bun builds need no sidecar file.
     const { PhotonImage, resize, SamplingFilter } = await import('@cf-wasm/photon/node');
     const original = PhotonImage.new_from_byteslice(bytes);
-    let preview;
+    let preview, oriented;
     try {
       if (original.get_width() !== width || original.get_height() !== height) return null;
       const scale = Math.min(1, INLINE_IMAGE_SIDE / Math.max(width, height));
       const w = Math.max(1, Math.round(width * scale));
       const h = Math.max(1, Math.round(height * scale));
       if (scale < 1) preview = resize(original, w, h, SamplingFilter.Triangle);
-      const png = (preview ?? original).get_bytes();
-      if (png.length > MAX_IMAGE_BASE64 * 3 / 4) return null;
-      return { w, h, data: Buffer.from(png).toString('base64') };
+      const image = preview ?? original;
+      const jpeg = mimeType === 'image/jpeg';
+      const orientation = jpeg ? jpegOrientation(bytes) : 1;
+      const swapped = orientation >= 5;
+      const [displayWidth, displayHeight] = swapped ? [h, w] : [w, h];
+      if (orientation !== 1) {
+        oriented = new PhotonImage(orientPixels(image.get_raw_pixels(), w, h, orientation), displayWidth, displayHeight);
+      }
+      const opaque = jpeg || isOpaque(original.get_raw_pixels());
+      const encoded = encodePreview(oriented ?? image, opaque);
+      return encoded && { ...encoded, displayWidth, displayHeight, swapped };
     } finally {
+      oriented?.free();
       preview?.free();
       original.free();
     }
@@ -79,12 +109,14 @@ async function readImage(path, mimeType, shown) {
   const bmp = mimeType === 'image/bmp';
   const oversized = Math.max(width, height) > INLINE_IMAGE_SIDE;
   if (bmp || oversized) {
-    const preview = await previewImage(bytes, width, height);
+    const preview = await previewImage(bytes, mimeType, width, height);
     if (preview) {
+      const original = preview.swapped ? `${height}x${width}` : `${width}x${height}`;
+      const format = preview.mimeType === 'image/jpeg' ? 'JPEG' : 'PNG';
       const change = oversized
-        ? `Resized from ${width}x${height} to ${preview.w}x${preview.h} pixels. Use bash to crop the original and read the crop if you need more detail.`
-        : `Converted ${width}x${height} BMP to PNG.`;
-      return attached(`${note}\n[${change}]`, preview.data, 'image/png');
+        ? `Resized from ${original} to ${preview.displayWidth}x${preview.displayHeight} pixels. Use bash to crop the original and read the crop if you need more detail.`
+        : `Converted ${original} BMP to ${format}.`;
+      return attached(`${note}\n[${change}]`, preview.data, preview.mimeType);
     }
   }
   if (bmp) return omitted('could not be converted to a supported inline image format.');

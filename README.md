@@ -198,9 +198,10 @@ what the level does not allow is refused. MCP servers and image prompts are not 
 | `bash` | Runs a command, with a timeout; the whole process group is stopped on timeout or cancel |
 
 `read` recognizes PNG, JPEG, WebP, GIF and BMP by content. Images over 1600 pixels on their longest side
-are resized proportionally to a PNG preview; smaller images are not enlarged. BMP is converted to PNG
-even when no resizing is needed. A preview is a still image, not an animation. The tool reports the
-original and resized dimensions so you can crop the original with `bash` and read the crop for more detail.
+are resized proportionally; smaller images are not enlarged. BMP is converted even when no resizing
+is needed. Previews use the smaller of PNG and JPEG for opaque images, and PNG for transparency.
+A preview is a still image, not an animation. JPEG previews honor EXIF orientation. The tool reports
+both display sizes so you can crop the original with `bash` and read the crop for more detail.
 If the preview cannot be made or is too large to attach, the original image rules and limits still apply.
 
 A failed or refused call is an error result for the model, and the turn goes on. A turn ends after 100 model steps

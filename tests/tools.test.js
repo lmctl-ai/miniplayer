@@ -4,6 +4,7 @@ import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, wri
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { PhotonImage, resize, SamplingFilter } from '@cf-wasm/photon/node';
 
 import { createTools, toolArguments } from '../src/tools/index.js';
 import { resolveToolPath } from '../src/tools/paths.js';
@@ -69,7 +70,7 @@ test('read: images are attached by content, not by name', async (t) => {
   assert.equal((await run('read', { path: 'not.png' })).content[0].text, 'just text');
 });
 
-test('read: large PNG, JPEG, WebP and GIF files get a 1600px PNG preview', async (t) => {
+test('read: large PNG, JPEG, WebP and GIF files get a 1600px preview', async (t) => {
   const { run, file } = setup(t);
   for (const ext of ['png', 'jpg', 'webp', 'gif']) {
     const name = `wide.${ext}`;
@@ -85,6 +86,96 @@ test('read: large PNG, JPEG, WebP and GIF files get a 1600px PNG preview', async
       ]);
     }
   }
+});
+
+function encodeImage(width, height, pixel, encode) {
+  const rgba = new Uint8Array(width * height * 4);
+  for (let y = 0, i = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1, i += 4) pixel(rgba, i, x, y);
+  }
+  const image = new PhotonImage(rgba, width, height);
+  try { return Buffer.from(encode(image)); } finally { image.free(); }
+}
+
+test('read: a noisy 4000x3000 photo attaches as a JPEG even when the PNG exceeds the limit', async (t) => {
+  const { run, file } = setup(t);
+  let seed = 1;
+  const photo = encodeImage(4000, 3000, (rgba, i) => {
+    seed ^= seed << 13; seed ^= seed >>> 17; seed ^= seed << 5;
+    rgba[i] = seed; rgba[i + 1] = seed >>> 8; rgba[i + 2] = seed >>> 16; rgba[i + 3] = 255;
+  }, (image) => image.get_bytes_jpeg(25));
+  const limit = 4.5 * 1024 * 1024 * 3 / 4;
+  assert.ok(photo.length > limit);
+  const original = PhotonImage.new_from_byteslice(photo);
+  const pngPreview = resize(original, 1600, 1200, SamplingFilter.Triangle);
+  let pngBytes;
+  try { pngBytes = pngPreview.get_bytes().length; } finally { pngPreview.free(); original.free(); }
+  assert.ok(pngBytes > limit);
+  file('camera.jpg', photo);
+  const start = performance.now();
+  const { content: [note, image] } = await run('read', { path: 'camera.jpg' });
+  const elapsed = performance.now() - start;
+  assert.match(note.text, /Resized from 4000x3000 to 1600x1200/);
+  assert.equal(image.mimeType, 'image/jpeg');
+  const attached = Buffer.from(image.data, 'base64');
+  assert.ok(attached.length <= limit);
+  assert.deepEqual(imageSize(attached, image.mimeType), [1600, 1200]);
+  t.diagnostic(`Photo bytes: ${photo.length} original, ${pngBytes} PNG, ${attached.length} attached; read ${Math.round(elapsed)} ms`);
+});
+
+test('read: previews retain alpha instead of choosing JPEG', async (t) => {
+  const { run, file } = setup(t);
+  file('alpha.png', encodeImage(1800, 20, (rgba, i, x) => {
+    rgba[i] = 200; rgba[i + 3] = x < 900 ? 64 : 255;
+  }, (image) => image.get_bytes()));
+  const { content: [, image] } = await run('read', { path: 'alpha.png' });
+  assert.equal(image.mimeType, 'image/png');
+  const decoded = PhotonImage.new_from_byteslice(Buffer.from(image.data, 'base64'));
+  try { assert.equal(decoded.get_raw_pixels()[3], 64); } finally { decoded.free(); }
+});
+
+function withOrientation(jpeg, orientation, little) {
+  const app1 = Buffer.alloc(36);
+  Buffer.from('ffe10022457869660000', 'hex').copy(app1);
+  Buffer.from(little ? '49492a000800000001001201030001000000' : '4d4d002a0000000800010112000300000001', 'hex').copy(app1, 10);
+  app1[little ? 28 : 29] = orientation;
+  return Buffer.concat([jpeg.subarray(0, 2), app1, jpeg.subarray(2)]);
+}
+
+test('read: all JPEG EXIF orientations are baked into previews, but small originals stay untouched', async (t) => {
+  const { run, file } = setup(t);
+  const colors = [[255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 0]];
+  const quad = (width) => encodeImage(width, 40, (rgba, i, x, y) => {
+    rgba.set([...colors[(x >= width / 2 ? 1 : 0) + (y >= 20 ? 2 : 0)], 255], i);
+  }, (image) => image.get_bytes_jpeg(90));
+  const jpeg = quad(2000);
+  const cornerOrder = ['0123', '1032', '3210', '2301', '0213', '2031', '3120', '1302'];
+  for (const [index, corners] of cornerOrder.entries()) {
+    const tag = index + 1;
+    file('phone.jpg', withOrientation(jpeg, tag, tag % 2 === 0));
+    const { content: [note, image] } = await run('read', { path: 'phone.jpg' });
+    const [w, h] = tag < 5 ? [1600, 32] : [32, 1600];
+    assert.ok(note.text.includes(`Resized from ${tag < 5 ? '2000x40' : '40x2000'} to ${w}x${h}`), note.text);
+    assert.deepEqual(imageSize(Buffer.from(image.data, 'base64'), image.mimeType), [w, h]);
+    const decoded = PhotonImage.new_from_byteslice(Buffer.from(image.data, 'base64'));
+    try {
+      const rgba = decoded.get_raw_pixels();
+      for (const [corner, [x, y]] of [[4, 4], [w - 5, 4], [4, h - 5], [w - 5, h - 5]].entries()) {
+        const offset = (y * w + x) * 4;
+        const expected = colors[Number(corners[corner])];
+        assert.ok(expected.every((value, channel) => Math.abs(value - rgba[offset + channel]) < 12), `tag ${tag}, corner ${corner}`);
+      }
+    } finally { decoded.free(); }
+  }
+  const malformed = withOrientation(jpeg, 6, false);
+  malformed.writeUInt32BE(0xffffffff, 16); // IFD0 offset outside EXIF.
+  file('broken-exif.jpg', malformed);
+  assert.match((await run('read', { path: 'broken-exif.jpg' })).content[0].text, /Resized from 2000x40 to 1600x32/);
+  const small = withOrientation(quad(80), 6, true);
+  file('small.jpg', small);
+  assert.deepEqual((await run('read', { path: 'small.jpg' })).content[1], {
+    type: 'image', mimeType: 'image/jpeg', data: small.toString('base64'),
+  });
 });
 
 test('read: portrait and small BMP files convert without upscaling', async (t) => {
@@ -103,7 +194,7 @@ test('read: portrait and small BMP files convert without upscaling', async (t) =
     file('portrait.bmp', bmp);
     const { content: [note, image] } = await run('read', { path: 'portrait.bmp' });
     assert.match(note.text, height > 1600 ? /Resized from 2x2000 to 2x1600/ : /Converted 2x32 BMP to PNG/);
-    assert.equal(image.mimeType, 'image/png');
+    assert.match(image.mimeType, /^image\/(png|jpeg)$/);
     assert.deepEqual(imageSize(Buffer.from(image.data, 'base64'), image.mimeType), [2, expected]);
   }
 });
