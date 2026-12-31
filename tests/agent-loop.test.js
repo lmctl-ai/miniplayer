@@ -319,7 +319,7 @@ test('1M-window models auto-compact above 200k by default and below higher-price
   assert.equal(summaries.length, 1, 'compacts below the 100k price tier');
 });
 
-test('a single request exceeding a 429 TPM limit fails cleanly without looping when there is no prior history to compact', async (t) => {
+test('a single request exceeding a 429 TPM limit fails cleanly without looping when there is no prior history or when the newest tool result alone exceeds the limit', async (t) => {
   const notices = [];
   const { turn, requests } = setup(t, [
     () => {
@@ -332,4 +332,20 @@ test('a single request exceeding a 429 TPM limit fails cleanly without looping w
   await assert.rejects(turn('huge initial prompt'), /Request too large/);
   assert.equal(requests.length, 1);
   assert.deepEqual(notices, ['[rate limit: request exceeds 10000 tokens/min; nothing earlier to compact]']);
+
+  const toolNotices = [];
+  const big = setup(t, [
+    'earlyok',
+    calls(['write', { path: 'big', content: 'z'.repeat(10_000) }], ['read', { path: 'big' }]),
+    () => {
+      throw Object.assign(
+        new Error('Rate limit reached on tokens per min (TPM): Limit 1000, Used 0, Requested 2600.'),
+        { statusCode: 429 },
+      );
+    },
+  ], { onModelNotice: (msg) => toolNotices.push(msg) });
+  await big.turn('first');
+  await assert.rejects(big.turn('run big tool'), /Limit 1000/);
+  assert.equal(big.requests.length, 3, 'skips a useless summary call when the newest tool result alone exceeds the limit');
+  assert.deepEqual(toolNotices, ['[rate limit: request exceeds 1000 tokens/min; newest context alone exceeds limit]']);
 });

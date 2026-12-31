@@ -1,6 +1,6 @@
 // One conversation: every command that talks to a model goes through Agent.turn(). It makes one model step at a
 // time, writes each message to the transcript before acting on it, and is the only place that runs tools.
-import { NOTES_PROMPT, NOTES_SYSTEM_PROMPT, compactionLimits, contextTokens, contextWindow, conversation, findCut, summarize } from './compaction.js';
+import { NOTES_PROMPT, NOTES_SYSTEM_PROMPT, compactionLimits, contextTokens, contextWindow, conversation, estimateTokens, findCut, summarize } from './compaction.js';
 import { catalogTtlMs } from './catalog.js';
 import { configPath, obsoleteModelConfigNotice } from './config.js';
 import { loadContextFiles, loadMemoryIndex, promptSections } from './context.js';
@@ -318,19 +318,23 @@ export class Agent {
   }
 
   async currentUsage(signal) {
-    await this.loadCatalog();
-    const path = this.transcript.activePath();
-    if (!path.some((entry) => (entry.message?.usage?.totalTokens ?? entry.usage?.totalTokens ?? 0) > 0)) return null;
-    let record;
     try {
-      [{ record }] = await this.selectModels(signal);
+      const path = this.transcript.activePath();
+      if (!path.some((entry) => (entry.message?.usage?.totalTokens ?? entry.usage?.totalTokens ?? 0) > 0)) return null;
+      await this.loadCatalog();
+      let record;
+      try {
+        [{ record }] = await this.selectModels(signal);
+      } catch {
+        const saved = this.selector ?? this.transcript.lastModel;
+        record = this.records?.find((item) => item?.miniplayer?.id === saved);
+        if (!record) return null;
+      }
+      await this.loadContext();
+      return this.usageSummary(record);
     } catch {
-      const saved = this.selector ?? this.transcript.lastModel;
-      record = this.records?.find((item) => item?.miniplayer?.id === saved);
-      if (!record) return null;
+      return null;
     }
-    await this.loadContext();
-    return this.usageSummary(record);
   }
 
   async compactIfNeeded(record, signal) {
@@ -364,6 +368,14 @@ export class Agent {
     const cut = primaryCut >= 0 ? primaryCut : findCut(items, 1);
     if (cut < 0) {
       this.reportInfo(`[rate limit: request exceeds ${limit} tokens/min; nothing earlier to compact]`);
+      return false;
+    }
+    const keptTokens = items.slice(cut).reduce(
+      (sum, { message }) => sum + (message.role === 'system' ? 0 : estimateTokens(message)),
+      0,
+    );
+    if (keptTokens >= limit) {
+      this.reportInfo(`[rate limit: request exceeds ${limit} tokens/min; newest context alone exceeds limit]`);
       return false;
     }
     return this.compact({

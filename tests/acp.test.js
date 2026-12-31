@@ -402,5 +402,17 @@ test('ACP emits usage_update with context size and cumulative session cost, and 
     size: 1_000_000,
     cost: { amount: 0.215, currency: 'USD' },
   });
+
+  // session/load succeeds even if the catalog cannot be loaded, dropping only usage_update.
+  updates.length = 0;
+  const offlineRuntime = {
+    ...runtime,
+    loadCatalog: async () => { throw new Error('offline'); },
+  };
+  const loader = new AcpAgent({ runtime: offlineRuntime, model: 'openai/priced', send: (msg) => updates.push(msg.params.update) });
+  await initialize(loader);
+  assert.deepEqual(await loader.handle('session/load', { cwd, sessionId, mcpServers: [] }), { sessionId });
+  assert.ok(updates.some((u) => u.sessionUpdate === 'agent_message_chunk'));
+  assert.equal(updates.some((u) => u.sessionUpdate === 'usage_update'), false);
 });
 

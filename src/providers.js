@@ -66,7 +66,18 @@ export function createProxyRecord(selector, records = []) {
   };
 }
 
+const nonemptyString = (value) => typeof value === 'string' && value.length > 0;
+
+export function hasProxyCredentials(config = {}, env = process.env) {
+  const settings = providerConfig(config, PROXY_PROVIDER);
+  return (nonemptyString(env[PROXY_URL_ENV]) || nonemptyString(settings.baseURL))
+    && (nonemptyString(env[PROXY_KEY_ENV]) || nonemptyString(settings.apiKey));
+}
+
 function proxyRoute(route, config, env) {
+  if (!Object.hasOwn(PROXY_ROUTES, route.upstream) || route.base_url !== null || route.key_env !== PROXY_KEY_ENV) {
+    throw new MiniplayerError(`Catalog route for "${route.id ?? PROXY_PROVIDER}" cannot use ${PROXY_PROVIDER} credentials`);
+  }
   const settings = providerConfig(config, PROXY_PROVIDER);
   const address = env[PROXY_URL_ENV] || settings.baseURL;
   if (!address) {
@@ -87,6 +98,9 @@ function proxyRoute(route, config, env) {
 function catalogRoute(record, config, env) {
   const route = record.miniplayer;
   const label = route.id ?? record.record_id;
+  if (route.provider === PROXY_PROVIDER || route.key_env === PROXY_KEY_ENV) {
+    throw new MiniplayerError(`Catalog route for "${label}" cannot use ${PROXY_PROVIDER} credentials`);
+  }
   if (route.sdk !== 'openai-compatible' && !SDK_FACTORIES[route.sdk]) {
     throw new MiniplayerError(`Unsupported sdk "${route.sdk}" for model "${label}"`);
   }
@@ -116,7 +130,7 @@ export function knownProviderRoutes(records = []) {
   const routes = new Map();
   for (const record of records) {
     const route = record?.miniplayer;
-    if (!route?.provider || routes.has(route.provider)) continue;
+    if (!route?.provider || route.provider === PROXY_PROVIDER || route.key_env === PROXY_KEY_ENV || routes.has(route.provider)) continue;
     routes.set(route.provider, {
       provider: route.provider, sdk: route.sdk, base_url: route.base_url ?? null, key_env: route.key_env ?? null,
     });
@@ -215,10 +229,31 @@ function retryAfterMs(value, now) {
   return Number.isFinite(date) ? Math.max(0, date - now) : undefined;
 }
 
-/** Parse a wait duration from a rate-limit error message ("try again in 3.7s", "1m20s", "450ms", "a minute"). */
+function withResponseMessage(error) {
+  if (!(error instanceof Error) || typeof error.responseBody !== 'string' || (error.data !== undefined && error.message)) {
+    return error;
+  }
+  const body = error.responseBody.trim();
+  if (!body) return error;
+  let detail;
+  try {
+    const parsed = JSON.parse(body);
+    detail = [parsed?.error?.message, parsed?.error, parsed?.message, parsed?.detail]
+      .find((value) => typeof value === 'string' && value.trim());
+  } catch {
+    if (!body.startsWith('<')) detail = body.split(/\r?\n/, 1)[0].slice(0, 500);
+  }
+  if (detail) error.message = detail.trim();
+  else if (!error.message && Number.isInteger(error.statusCode)) error.message = `HTTP ${error.statusCode}`;
+  return error;
+}
+
+/** Parse a wait duration from a rate-limit error message ("try again in 3.7s", "1m20s", "7h12m0s", "450ms", "a minute"). */
 export function tryAgainMs(text) {
   if (typeof text !== 'string' || !text) return undefined;
   if (/\b(?:try\s+again|retry)\s+(?:in|after)\s+(?:a|one)\s+minute\b/i.test(text)) return 60_000;
+  const hms = /\b(?:try\s+again|retry)\s+(?:in|after)\s+(\d+(?:\.\d+)?)\s*h(?:(?:ou)?rs?)?(?:\s*(\d+(?:\.\d+)?)\s*m(?:in(?:ute)?s?)?)?(?:\s*(\d+(?:\.\d+)?)\s*s(?:ec(?:ond)?s?)?)?\b/i.exec(text);
+  if (hms) return Math.ceil((Number(hms[1]) * 3600 + Number(hms[2] ?? 0) * 60 + Number(hms[3] ?? 0)) * 1000);
   const minSec = /\b(?:try\s+again|retry)\s+(?:in|after)\s+(\d+(?:\.\d+)?)\s*m(?:in(?:ute)?s?)?(?:\s*(\d+(?:\.\d+)?)\s*s(?:ec(?:ond)?s?)?)?\b/i.exec(text);
   if (minSec) return Math.ceil((Number(minSec[1]) * 60 + Number(minSec[2] ?? 0)) * 1000);
   const ms = /\b(?:try\s+again|retry)\s+(?:in|after)\s+(\d+(?:\.\d+)?)\s*(?:ms|milliseconds?)\b/i.exec(text);
@@ -264,9 +299,11 @@ async function requestWithBackoff(request, {
   let startedAt;
   let windowMs = RETRY_WINDOW_MS;
   let backoff = 1000;
+  let attempts = 0;
   while (true) {
     signal.throwIfAborted();
-    try { return await request(); } catch (error) {
+    try { return await request(); } catch (rawError) {
+      const error = withResponseMessage(rawError);
       signal.throwIfAborted();
       const status = error?.statusCode;
       if (status !== 503 && status !== 529 && (status !== 429 || failoverOnRateLimit)) throw error;
@@ -275,8 +312,14 @@ async function requestWithBackoff(request, {
       const at = now();
       startedAt ??= at;
       const headerDelay = retryAfterMs(error.responseHeaders?.['retry-after'], at);
-      const bodyDelay = rateLimit?.retryMs === undefined ? undefined : Math.min(rateLimit.retryMs, MAX_TRY_AGAIN_MS);
-      if (headerDelay === undefined && bodyDelay !== undefined) windowMs = Math.max(windowMs, TRY_AGAIN_WINDOW_MS);
+      if (headerDelay === undefined && rateLimit?.retryMs !== undefined) {
+        if (rateLimit.retryMs > MAX_TRY_AGAIN_MS) throw error;
+        windowMs = Math.max(windowMs, TRY_AGAIN_WINDOW_MS);
+      }
+      attempts += 1;
+      const bodyDelay = rateLimit?.retryMs === undefined
+        ? undefined
+        : (attempts > 3 ? Math.max(rateLimit.retryMs, backoff) : rateLimit.retryMs);
       const delay = Math.max(250, headerDelay ?? bodyDelay ?? backoff);
       if (at + delay > startedAt + windowMs) throw error;
       if (status === 429) onRetry?.({ status, delayMs: delay, rateLimit });
