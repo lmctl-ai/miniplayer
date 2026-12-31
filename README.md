@@ -117,7 +117,7 @@ key env var, so miniplayer needs no provider table of its own.
 - **llmproxy**: `llmproxy/<provider>/<model>` (for example `llmproxy/anthropic/claude-haiku-5-5`) sends the
   model through an llmproxy server, which holds the provider keys and gives you one app key. Export
   `LLMPROXY_URL` (the server origin) and `LLMPROXY_KEY`. Supported providers: `openai`, `anthropic`,
-  `ollama-cloud`, `deepseek` and `openrouter`. A provider's own key is never sent to the proxy.
+  `ollama-cloud`, `deepseek`, `openrouter` and `gemini`. A provider's own key is never sent to the proxy.
 - **Older catalogs** without routes do not work. miniplayer says so and how to refresh the cache.
 
 ## Interaction modes

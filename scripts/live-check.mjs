@@ -23,6 +23,7 @@ const MEMBERS = {
   'llmproxy-ollama-cloud': { model: 'llmproxy/ollama-cloud/deepseek-v4.1-flash', key: 'LLMPROXY_KEY', needs: 'LLMPROXY_URL' },
   'llmproxy-deepseek': { model: 'llmproxy/deepseek/deepseek-flash', key: 'LLMPROXY_KEY', needs: 'LLMPROXY_URL' },
   'llmproxy-openrouter': { model: 'llmproxy/openrouter/z-ai/glm-5.4', key: 'LLMPROXY_KEY', needs: 'LLMPROXY_URL' },
+  'llmproxy-gemini': { model: 'llmproxy/gemini/gemini-3.8-flash', key: 'LLMPROXY_KEY', needs: 'LLMPROXY_URL' },
 };
 
 const argv = process.argv.slice(2).filter((arg) => arg !== '--keep');

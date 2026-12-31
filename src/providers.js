@@ -33,6 +33,7 @@ const PROXY_ROUTES = {
   'ollama-cloud': { path: 'ollama/v1', sdk: 'openai-compatible' },
   deepseek: { path: 'deepseek/v1', sdk: 'openai-compatible' },
   openrouter: { path: 'openrouter/v1', sdk: 'openai-compatible' },
+  gemini: { path: 'gemini/v1beta', sdk: 'google' },
 };
 
 /** The record for `llmproxy/<provider>/<model>`, with the direct model's catalog facts when listed. */

@@ -25,7 +25,7 @@ test('live-check.mjs lists provider/model members without calling a model', () =
   assert.equal(result.status, 0, result.stderr);
   const rows = result.stdout.trim().split('\n').map((line) => line.split('\t'));
   assert.deepEqual(rows.map(([name]) => name), ['ollama', 'ollama-cloud', 'openai', 'anthropic', 'deepseek', 'openrouter',
-    'llmproxy-openai', 'llmproxy-anthropic', 'llmproxy-ollama-cloud', 'llmproxy-deepseek', 'llmproxy-openrouter']);
+    'llmproxy-openai', 'llmproxy-anthropic', 'llmproxy-ollama-cloud', 'llmproxy-deepseek', 'llmproxy-openrouter', 'llmproxy-gemini']);
   for (const [name, model] of rows) assert.ok(model.startsWith(`${name.replace('llmproxy-', 'llmproxy/')}/`), `${model} must be a routed id`);
 });
 
