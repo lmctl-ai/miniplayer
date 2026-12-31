@@ -1,13 +1,11 @@
 import { blockedModelIds } from './catalog.js';
-import { resolveProviderRoute } from './providers.js';
+import { createRoutedPassthroughRecord, resolveProviderRoute } from './providers.js';
 
 const priceOf = (record) => {
   const { input_per_1m_tokens: input, output_per_1m_tokens: output } = record.pricing ?? {};
-  return [input, output].every(value => Number.isFinite(value) && value >= 0) ? input + output : Infinity;
+  return Number.isFinite(input) && Number.isFinite(output) ? input + output : Infinity;
 };
-const createdAt = record => Number.isFinite(record.created_unix) ? record.created_unix : -Infinity;
-const byId = (a, b) => a.miniplayer.id < b.miniplayer.id ? -1 : a.miniplayer.id > b.miniplayer.id ? 1 : 0;
-const byPriority = (a, b) => priceOf(a) - priceOf(b) || createdAt(b) - createdAt(a) || byId(a, b);
+const isDefault = record => record.miniplayer?.default === true;
 
 async function localModels(baseURL, fetchImpl, signal) {
   const controller = new AbortController();
@@ -32,32 +30,47 @@ async function localModels(baseURL, fetchImpl, signal) {
   }
 }
 
-/** Choose one cheap, current catalog model per available provider; no guessed IDs. */
-export async function catalogPool(records, { config = {}, env = process.env, fetchImpl = globalThis.fetch, signal, now = Date.now(), requireTools = true } = {}) {
+/** Use lmprice defaults, except for a local server with a single installed model. */
+export async function catalogPool(records, { config = {}, env = process.env, fetchImpl = globalThis.fetch, signal, requireTools = true } = {}) {
+  signal?.throwIfAborted();
+  if (!records.some(isDefault)) return [];
   const blocked = blockedModelIds(records);
-  const local = new Map();
-  const candidates = await Promise.all(records.map(async record => {
+  const usable = record => !blocked.has(record.miniplayer.id)
+    && !(requireTools && record.capabilities?.supports_function_calling === false);
+  const candidates = [];
+  const locals = new Map();
+  const listed = new Map();
+  for (const record of records) {
     const spec = record.miniplayer;
-    if (!spec?.id || record.mode !== 'chat' || blocked.has(spec.id) || Date.parse(record.deprecation_date) <= now
-      || (requireTools && record.capabilities?.supports_function_calling !== true) || !Number.isFinite(priceOf(record))) return null;
+    if (!spec?.id) continue;
+    listed.set(spec.id, record);
+    if (spec.key_env && (!isDefault(record) || !env[spec.key_env])) continue;
     let route;
-    try { route = resolveProviderRoute(record, config, env); } catch { return null; }
+    try { route = resolveProviderRoute(record, config, env); } catch { continue; }
     if (route.requiresApiKey) {
-      const { input_per_1m_tokens: input, output_per_1m_tokens: output } = record.pricing;
-      return spec.key_env && env[spec.key_env] && input > 0 && output > 0 ? record : null;
+      if (isDefault(record) && env[route.envKey] && usable(record)) candidates.push(record);
+    } else if (route.kind === 'openai-compatible' && route.baseURL && (!locals.has(spec.provider) || isDefault(record))) {
+      locals.set(spec.provider, { record, route });
     }
-    if (route.kind !== 'openai-compatible' || !route.baseURL) return null;
-    if (!local.has(route.baseURL)) local.set(route.baseURL, localModels(route.baseURL, fetchImpl, signal));
-    const installed = await local.get(route.baseURL);
+  }
+  const probes = new Map();
+  const local = await Promise.all([...locals].map(async ([provider, { record, route }]) => {
+    if (!probes.has(route.baseURL)) probes.set(route.baseURL, localModels(route.baseURL, fetchImpl, signal));
+    const installed = [...new Set(await probes.get(route.baseURL))];
     // Ollama accepts an untagged name for its :latest tag.
-    const latest = spec.provider === 'ollama' && !route.modelId.split('/').at(-1).includes(':') && installed.includes(`${route.modelId}:latest`);
-    return installed.includes(route.modelId) || latest ? record : null;
+    const latest = provider === 'ollama' && !route.modelId.split('/').at(-1).includes(':')
+      && !blocked.has(`${provider}/${route.modelId}:latest`) && installed.includes(`${route.modelId}:latest`);
+    if (isDefault(record) && usable(record) && (installed.includes(route.modelId) || latest)) return record;
+    if (installed.length !== 1) return null;
+    const id = `${provider}/${installed[0]}`;
+    const untagged = provider === 'ollama' && id.endsWith(':latest') ? id.slice(0, -7) : id;
+    if (blocked.has(id) || blocked.has(untagged)) return null;
+    // Use the exact name and endpoint reported by the probe, keeping any catalog capabilities.
+    const passthrough = createRoutedPassthroughRecord(id, [record]);
+    const singleton = listed.get(id) ?? listed.get(untagged) ?? passthrough;
+    return passthrough && usable(singleton) ? { ...singleton, miniplayer: passthrough.miniplayer } : null;
   }));
   signal?.throwIfAborted();
-  const providers = new Map();
-  for (const record of candidates.filter(Boolean).sort(byPriority)) {
-    const { provider, id } = record.miniplayer;
-    if (!providers.has(provider)) providers.set(provider, { record, selector: id });
-  }
-  return [...providers.values()];
+  return [...candidates, ...local.filter(Boolean)].sort((a, b) => priceOf(a) - priceOf(b))
+    .map(record => ({ record, selector: record.miniplayer.id }));
 }

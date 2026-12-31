@@ -33,6 +33,8 @@ export function routed(id, extra = {}) {
   };
 }
 
+export const marked = record => ({ ...record, miniplayer: { ...record.miniplayer, default: true } });
+
 /** Every session file under a MINIPLAYER_HOME, parsed: [{ path, header, entries, messages }]. */
 export function readSessions(home) {
   return readdirSync(join(home, 'sessions'), { recursive: true }).filter((name) => name.endsWith('.jsonl')).sort().map((name) => {

@@ -5,50 +5,52 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { catalogPool } from '../src/selection.js';
 import { generateFromPool, isFailoverError } from '../src/pool.js';
 import { main } from '../src/index.js';
-import { memoryIo, routed, tempDir } from './helpers.js';
+import { marked, memoryIo, routed, tempDir } from './helpers.js';
 
-const priced = (id, input, output, extra = {}) => routed(id, {
+const priced = (id, input, output, extra = {}) => marked(routed(id, {
   pricing: { input_per_1m_tokens: input, output_per_1m_tokens: output },
   capabilities: { supports_function_calling: true }, ...extra,
-});
+}));
 const selected = (pool) => pool.map(({ selector }) => selector);
 const noFetch = () => assert.fail('must not probe a keyed provider');
 const env = { OPENAI_API_KEY: 'key-fixture-o', ANTHROPIC_API_KEY: 'key-fixture-a' };
 const records = [priced('openai/fixture-a', 2, 4), priced('anthropic/fixture-b', 1, 7)];
 
-test('uses only eligible catalog rows and takes the cheapest per provider, with date then ID ties', async () => {
-  const oldRoute = priced('openai/blocked', 1, 1);
+test('uses only marked, routed, unblocked defaults with a key, ordered by price', async () => {
+  const oldRoute = priced('openai/blocked', 0, 0);
+  const cheaper = routed('openai/unmarked', { pricing: { input_per_1m_tokens: 0, output_per_1m_tokens: 0 } });
   const pool = await catalogPool([
-    ...records, priced('openai/zero-input', 0, 1), priced('openai/zero-output', 1, 0), priced('openai/both-zero', 0, 0),
-    priced('openai/newer-z', 1, 5, { created_unix: 200 }), priced('openai/newer-a', 3, 3, { created_unix: 200 }),
-    priced('openai/older', 2, 4, { created_unix: 100 }),
-    priced('openai/retired', 1, 1, { deprecation_date: '2026-01-01' }),
-    oldRoute, { ...oldRoute, miniplayer: null, blocked: { replacement: 'openai/newer-a' } },
-    priced('openai/no-tools', 1, 1, { capabilities: { supports_function_calling: false } }),
-    priced('openai/unknown-tools', 1, 1, { capabilities: {} }),
-    priced('openai/not-chat', 1, 1, { mode: 'embedding' }),
-    priced('openai/no-price', 1, null), priced('openai/unrouted', 1, 1, { miniplayer: null }),
-    priced('gemini/no-key', 1, 1),
-  ], { env, now: Date.parse('2026-02-01'), fetchImpl: noFetch });
-  assert.deepEqual(selected(pool), ['openai/newer-a', 'anthropic/fixture-b']);
+    priced('deepseek/unknown-price', 1, null), ...records.slice().reverse(), cheaper, oldRoute,
+    { ...oldRoute, miniplayer: null, blocked: { replacement: 'openai/fixture-a' } },
+    priced('gemini/no-key', 1, 1), routed('anthropic/not-routed', { miniplayer: null, default: true }),
+  ], { env: { ...env, DEEPSEEK_API_KEY: 'fixture' }, fetchImpl: noFetch });
+  assert.deepEqual(selected(pool), ['openai/fixture-a', 'anthropic/fixture-b', 'deepseek/unknown-price']);
 });
 
-test('keyless routes are probed once per effective endpoint and must list the selected model', async () => {
-  const calls = [];
-  const opts = {
-    env: { ...env, OLLAMA_HOST: 'http://localhost:9' },
-    config: { provider: { ollama: { baseURL: 'http://localhost:8/v1/' } } },
-    fetchImpl: async (url, options) => {
-      calls.push(String(url));
-      assert.equal(options.redirect, 'error');
-      assert.ok(options.signal);
-      return Response.json({ data: [{ id: 'present:latest' }, { id: 'other:tag' }] });
-    },
-  };
-  const local = [priced('ollama/absent', 0, 0), priced('ollama/present', 0, 0), priced('ollama/other:tag', 1, 1)];
-  assert.deepEqual(selected(await catalogPool([...local, ...records], opts)), ['ollama/present', ...records.map(record => record.miniplayer.id)]);
-  assert.deepEqual(calls, ['http://localhost:8/v1/models']);
-  assert.deepEqual(selected(await catalogPool([...local, ...records], { ...opts, fetchImpl: async () => { throw new Error('offline'); } })), records.map(r => r.miniplayer.id));
+test('keyless routes use the installed mark or an unambiguous singleton, including an unlisted model', async () => {
+  const fallbackRoute = routed('ollama/unmarked');
+  const localDefault = priced('ollama/preferred', 0, 0);
+  for (const [name, rows, installed, expected] of [
+    ['installed mark wins', [fallbackRoute, localDefault], ['other:tag', 'preferred:latest'], ['ollama/preferred']],
+    ['missing mark falls back', [localDefault], ['other:tag'], ['ollama/other:tag']],
+    ['no local mark falls back', [fallbackRoute], ['other:tag'], ['ollama/other:tag']],
+    ['no guessing from multiple models', [fallbackRoute], ['first', 'second'], []],
+    ['blocked singleton', [fallbackRoute, { ...localDefault, blocked: {} }], ['preferred:latest'], []],
+    ['offline', [localDefault], null, []],
+  ]) {
+    const calls = [];
+    const pool = await catalogPool([...rows, ...records], {
+      env: { ...env, OLLAMA_HOST: 'http://localhost:9' },
+      config: { provider: { ollama: { baseURL: 'http://localhost:8/v1/' } } },
+      fetchImpl: async (url, options) => {
+        calls.push([String(url), options.redirect]);
+        if (!installed) throw new Error('offline');
+        return Response.json({ data: installed.map(id => ({ id })) });
+      },
+    });
+    assert.deepEqual(calls, [['http://localhost:8/v1/models', 'error']], name);
+    assert.deepEqual(selected(pool).filter(id => id.startsWith('ollama/')), expected, name);
+  }
 });
 
 for (const error of [Object.assign(new Error('rate limited'), { statusCode: 429 }), Object.assign(new Error('fetch failed'), { code: 'ECONNREFUSED' })]) {
@@ -139,7 +141,7 @@ test('automatic classify needs no tool support and keeps stdout to one JSON line
   const cheap = priced('openai/no-tools', 1, 1, { capabilities: { supports_function_calling: false } });
   const answer = '{"label":"task-done","reason":"More tasks remain","confidence":0.9}';
   assert.equal(await main(['classify'], io, {
-    env, loadConfig: async () => ({}), loadCatalog: async () => [...records, cheap],
+    env, loadConfig: async () => ({}), loadCatalog: async () => [cheap, records[1]],
     generate: async ({ record, tools }) => {
       assert.equal(record, cheap);
       assert.deepEqual(tools, []);
@@ -150,26 +152,31 @@ test('automatic classify needs no tool support and keeps stdout to one JSON line
 });
 
 for (const [args, needsTools] of [[['run', 'hello'], false], [['chat', '--no-tools'], false], [['chat'], true]]) {
-  test(`automatic ${args.join(' ')} ${needsTools ? 'requires' : 'does not require'} known tool support`, async t => {
+  test(`automatic ${args.join(' ')} ${needsTools ? 'skips' : 'accepts'} a default known not to support tools`, async t => {
     const io = memoryIo('hello\n');
-    const cheap = priced('openai/unknown-tools', 1, 1, { capabilities: {} });
+    const cheap = priced('openai/no-tools', 1, 1, { capabilities: { supports_function_calling: false } });
     const calls = [];
     assert.equal(await main(args, io, {
       env: { ...env, MINIPLAYER_HOME: tempDir(t) }, loadConfig: async () => ({ contextFiles: false }),
-      loadCatalog: async () => [...records, cheap],
+      loadCatalog: async () => [cheap, records[1]],
       generate: async ({ record, tools }) => { calls.push([record, tools.length > 0]); return 'ok'; },
     }), 0);
-    assert.deepEqual(calls, [[needsTools ? records[0] : cheap, needsTools]]);
+    assert.deepEqual(calls, [[needsTools ? records[1] : cheap, needsTools]]);
   });
 }
 
-test('automatic selection with no eligible providers asks for -m without a model request', async () => {
-  const io = memoryIo();
-  assert.equal(await main(['run', 'hello'], io, {
-    env: {}, loadConfig: async () => ({}), loadCatalog: async () => records, generate: noFetch,
-  }), 1);
-  assert.equal(io.output().stdout, '');
-  assert.match(io.output().stderr, /No usable catalog model\. Specify -m\/--model/);
+test('no eligible default or no marks produces the same one-line guidance', async () => {
+  for (const [env, rows] of [[{}, records], [{ OPENAI_API_KEY: 'fixture' }, [routed('openai/unmarked'), routed('ollama/local')]]]) {
+    const io = memoryIo();
+    let probes = 0;
+    assert.equal(await main(['run', 'hello'], io, {
+      env, loadConfig: async () => ({}), loadCatalog: async () => rows, generate: noFetch,
+      fetch: async () => { probes++; return Response.json({ data: [{ id: 'local' }] }); },
+    }), 1);
+    assert.equal(probes, 0);
+    assert.equal(io.output().stdout, '');
+    assert.match(io.output().stderr, /^[^\n]*Specify -m\/--model;[^\n]*miniplayer models --routed\.\n$/);
+  }
 });
 
 test('runtime source has no hard-coded real-provider model IDs', () => {

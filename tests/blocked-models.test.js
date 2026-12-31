@@ -7,7 +7,7 @@ import test from 'node:test';
 import { AcpAgent } from '../src/acp.js';
 import { loadConfig } from '../src/config.js';
 import { main } from '../src/index.js';
-import { readSessions, memoryIo, routed, tempDir } from './helpers.js';
+import { marked, readSessions, memoryIo, routed, tempDir } from './helpers.js';
 
 const old = 'openai/gpt-5.6-luna';
 const next = 'openai/gpt-6-luna';
@@ -24,7 +24,7 @@ function setup(t) {
   const env = { MINIPLAYER_CONFIG: config, MINIPLAYER_HOME: dir, LLMPROXY_URL: 'https://proxy.example', LLMPROXY_KEY: 'fixture-proxy', OPENAI_API_KEY: 'fixture-provider' };
   const calls = [];
   const warnings = [];
-  let records = [tombstone, routed(next, { pricing: { input_per_1m_tokens: 1, output_per_1m_tokens: 1 }, capabilities: { supports_function_calling: true } })];
+  let records = [tombstone, marked(routed(next))];
   const deps = { env, loadConfig, loadCatalog: async () => records, generate: async ({ record }) => { calls.push(record.miniplayer.id); return 'answer'; } };
   return { dir, config, calls, warnings, deps, catalog: value => { records = value; }, configure: value => writeFileSync(config, JSON.stringify(value)),
     async run(...args) {

@@ -6,7 +6,7 @@ import test from 'node:test';
 
 import { Agent } from '../src/agent-loop.js';
 import { Transcript, sessionsDirectory } from '../src/transcript.js';
-import { readSessions, routed, tempDir, toolCall } from './helpers.js';
+import { marked, readSessions, routed, tempDir, toolCall } from './helpers.js';
 
 /** An agent on ollama/test whose model answers with `replies`, one per step (a value, or a function of the request). */
 function setup(t, replies, { config = {}, records = [routed('ollama/test')], env = {}, ...options } = {}) {
@@ -142,9 +142,9 @@ test('known keys never reach the transcript, the model or an error', async (t) =
 const busy = () => { throw Object.assign(new Error('rate limited'), { statusCode: 429 }); };
 const pool = {
   selector: undefined, env: { OPENAI_API_KEY: 'fixture', ANTHROPIC_API_KEY: 'fixture' },
-  records: ['openai/a', 'anthropic/b'].map((id, index) => routed(id, {
+  records: ['openai/a', 'anthropic/b'].map((id, index) => marked(routed(id, {
     pricing: { input_per_1m_tokens: index + 1, output_per_1m_tokens: 1 }, capabilities: { supports_function_calling: true },
-  })),
+  }))),
 };
 
 test('another pool model takes over only before the first step has succeeded', async (t) => {

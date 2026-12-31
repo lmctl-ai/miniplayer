@@ -104,16 +104,17 @@ that `id`, always `<provider>/<model>` (`anthropic/claude-opus-5-5`, `openai/gpt
 The route alone decides the SDK (`anthropic`, `openai`, `google` or `openai-compatible`), the base URL and the
 key env var, so miniplayer needs no provider table of its own.
 
-Without `-m` or a saved model, miniplayer picks one model per available provider from lmprice: routed chat models
-with both prices, no block, and no elapsed deprecation date. Tool support is required only when sending tools.
-Miniplayer picks the lowest sum of input and output prices, breaking ties by newer catalog creation date, then by ID.
-Keyed routes need their key environment variable and positive input and output prices. Keyless local models may
-have zero prices but are only candidates if the server lists them. If no candidate qualifies, specify `-m`.
+Without `-m` or a saved model, miniplayer tries lmprice's marked defaults (`miniplayer.default: true`) in order
+of combined input and output price, with unknown prices last. Keyed routes need their key environment variable.
+Blocked models are skipped, and defaults known not to support tools are only used when no tools are sent.
+A keyless local server uses its marked default if installed, or its sole listed model if there is exactly one.
+If the catalog has no default marks or none can be used, specify `-m`; see `miniplayer models --routed`.
 
-Miniplayer prints each attempted model to stderr. Before the first model step succeeds, automatic selection tries the
-next provider only on HTTP 429, connection refused, host or network unreachable, DNS failure, or connect timeout.
-It does not retry on header, body, or total timeouts, connection resets, or socket hang-ups: the provider may already
-have processed and billed the request.
+Miniplayer prints each automatically attempted model to stderr. Before the first model step succeeds, automatic
+selection moves to the next provider on HTTP 429, connection refused, host or network unreachable, DNS failure,
+or connect timeout. Otherwise a 429 retries the same model, as do overload responses (HTTP 503 or 529).
+Retries honor `Retry-After` within a one-minute retry window; the request timeout still applies. Header, body or
+total timeouts, connection resets, and socket hang-ups are not retried: the provider may already have billed the request.
 
 - **Brand-new models**: `<provider>/<any-model>` works for any provider the catalog routes, even if
   that exact model is not listed yet. An unknown provider fails with the list of known providers.

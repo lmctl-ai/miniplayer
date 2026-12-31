@@ -6,7 +6,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import test from 'node:test';
-import { bin, readSessions, routed, tempDir } from './helpers.js';
+import { bin, marked, readSessions, routed, tempDir } from './helpers.js';
 import { main } from '../src/index.js';
 import { formatToolTrace, WRAP_UP_PROMPT } from '../src/cli.js';
 
@@ -173,9 +173,7 @@ test('non-TTY stdin with no args behaves as run reading stdin', async () => {
   const exitCode = await main([], io, {
     generate: async ({ prompt }) => `processed:${prompt}`,
     env: { OPENAI_API_KEY: 'fixture-key' },
-    loadCatalog: async () => [routed('openai/test', {
-      capabilities: { supports_function_calling: true }, pricing: { input_per_1m_tokens: 1, output_per_1m_tokens: 1 },
-    })],
+    loadCatalog: async () => [marked(routed('openai/test'))],
     loadConfig: async () => ({}),
   });
 

@@ -1,5 +1,7 @@
 import { MiniplayerError } from './errors.js';
 
+export const MODEL_SELECTION_HINT = 'Specify -m/--model; list routed models with miniplayer models --routed.';
+
 const PRE_CONNECT_CODES = new Set([
   'ECONNREFUSED', 'ConnectionRefused', 'EHOSTUNREACH', 'ENETUNREACH',
   'ENOTFOUND', 'EAI_AGAIN', 'EAI_FAIL', 'EAI_NODATA', 'EAI_NONAME', 'UND_ERR_CONNECT_TIMEOUT',
@@ -36,5 +38,5 @@ export async function generateFromPool(candidates, generate, { signal, debug } =
       debug?.(`pool model "${candidate.selector}" hit a failover error`);
     }
   }
-  throw new MiniplayerError(`Provider pool exhausted; tried: ${candidates.map(({ selector }) => selector).join(', ')}. Specify a model with -m/--model.`);
+  throw new MiniplayerError(`Provider pool exhausted; tried: ${candidates.map(({ selector }) => selector).join(', ')}. ${MODEL_SELECTION_HINT}`);
 }

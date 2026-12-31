@@ -1,9 +1,11 @@
 import './isolate.js';
 import assert from 'node:assert/strict';
+import { once } from 'node:events';
 import { createServer } from 'node:http';
 import test from 'node:test';
 
-import { routed } from './helpers.js';
+import { marked, memoryIo, routed, tempDir } from './helpers.js';
+import { main } from '../src/index.js';
 import { createModel, generateStep, hasProviderCredential } from '../src/providers.js';
 
 test('requires the key a route names before creating a model', () => {
@@ -52,6 +54,94 @@ test('a step disables SDK retries, sends inert tool definitions, and never store
   assert.equal(seen[2].maxOutputTokens, 9000);
   assert.deepEqual(seen.map(call => call.maxRetries), [0, 0, 0]);
 });
+
+async function retryServer(t, reply) {
+  const requests = [];
+  const server = createServer(async (req, res) => {
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    requests.push(JSON.parse(body).model);
+    const { status = 200, after, drop, hold } = reply(requests.length);
+    if (drop) return req.socket.destroy();
+    if (hold) return;
+    res.writeHead(status, { 'content-type': 'application/json', ...(after === undefined ? {} : { 'Retry-After': after }) });
+    res.end(JSON.stringify(status === 200 ? {
+      id: 'fixture', model: requests.at(-1), choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+    } : { error: { message: 'provider busy' } }));
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => { server.closeAllConnections(); return new Promise(resolve => server.close(resolve)); });
+  const baseURL = `http://127.0.0.1:${server.address().port}/v1`;
+  return { requests, config: { provider: { openrouter: { baseURL }, deepseek: { baseURL } } } };
+}
+
+const retryEnv = { OPENROUTER_API_KEY: 'router-fixture', DEEPSEEK_API_KEY: 'deepseek-fixture' };
+const retryRecord = marked(routed('openrouter/fixture/primary', { pricing: { input_per_1m_tokens: 1, output_per_1m_tokens: 1 } }));
+const fixtureStep = { env: retryEnv, record: retryRecord, messages: [{ role: 'user', content: 'hello' }], timeoutMs: 0 };
+function fakeClock() {
+  let time = Date.UTC(2026, 0, 1);
+  const waits = [];
+  return { waits, now: () => time, wait: async (ms, _value, { signal }) => {
+    signal.throwIfAborted();
+    waits.push(ms);
+    time += ms;
+  } };
+}
+
+test('selected chat model retries 429, 503 and 529 with Retry-After or backoff', async t => {
+  const clock = fakeClock();
+  const after = new Date(clock.now() + 5700).toUTCString();
+  const { requests, config } = await retryServer(t, n => [
+    { status: 429, after: '3.7' }, { status: 503, after }, { status: 529 }, {},
+  ][n - 1]);
+  const io = memoryIo('hello\n');
+  assert.equal(await main(['chat', '-m', retryRecord.miniplayer.id], io, {
+    env: { ...retryEnv, MINIPLAYER_HOME: tempDir(t) }, loadConfig: async () => ({ ...config, contextFiles: false }),
+    loadCatalog: async () => [retryRecord], generate: options => generateStep({ ...options, retryClock: clock }),
+  }), 0);
+  assert.equal(io.output().stdout, 'ok\n');
+  assert.deepEqual(requests, Array(4).fill('fixture/primary'));
+  assert.deepEqual(clock.waits, [3700, 1300, 4000]);
+});
+
+test('persistent overload stops within one minute and never shortens Retry-After', async t => {
+  const clock = fakeClock();
+  const { requests, config } = await retryServer(t, () => ({ status: 529, after: '25' }));
+  await assert.rejects(generateStep({ ...fixtureStep, config, retryClock: clock }), { statusCode: 529 });
+  assert.deepEqual(clock.waits, [25000, 25000]);
+  assert.equal(requests.length, 3);
+});
+
+test('automatic selection immediately fails over on HTTP 429, but retries overload on the next model', async t => {
+  const clock = fakeClock();
+  const { requests, config } = await retryServer(t, n => [{ status: 429, after: '3.7' }, { status: 503, after: '2' }, {}][n - 1]);
+  const fallback = marked(routed('deepseek/fixture-fallback', { pricing: { input_per_1m_tokens: 2, output_per_1m_tokens: 2 } }));
+  const io = memoryIo();
+  assert.equal(await main(['run', 'hello'], io, {
+    env: retryEnv, loadConfig: async () => config, loadCatalog: async () => [fallback, retryRecord],
+    generate: options => generateStep({ ...options, retryClock: clock }),
+  }), 0);
+  assert.equal(io.output().stdout, 'ok');
+  assert.deepEqual(requests, ['fixture/primary', 'fixture-fallback', 'fixture-fallback']);
+  assert.deepEqual(clock.waits, [2000]);
+});
+
+for (const failure of ['reset', 'timeout']) {
+  test(`does not retry a ${failure} after the server receives the request`, async t => {
+    const clock = fakeClock();
+    const controller = new AbortController();
+    const { requests, config } = await retryServer(t, () => {
+      if (failure === 'reset') return { drop: true };
+      controller.abort(new DOMException('request timed out', 'TimeoutError'));
+      return { hold: true };
+    });
+    await assert.rejects(generateStep({ ...fixtureStep, config, signal: controller.signal, retryClock: clock }),
+      failure === 'timeout' ? { name: 'TimeoutError' } : /connect|fetch|socket/i);
+    assert.equal(requests.length, 1);
+    assert.deepEqual(clock.waits, []);
+  });
+}
 
 test('a redirect fails instead of taking the key to another host', async (t) => {
   let reached = 0;

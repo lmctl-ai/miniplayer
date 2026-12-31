@@ -1,3 +1,4 @@
+import { setTimeout as sleep } from 'node:timers/promises';
 import { createAnthropic } from '@ai-sdk/anthropic';
 import { createGoogleGenerativeAI } from '@ai-sdk/google';
 import { createOpenAI } from '@ai-sdk/openai';
@@ -203,12 +204,43 @@ function markForCache(messages, tools) {
   return [...messages.slice(0, -1), { ...last, providerOptions: { ...last.providerOptions, anthropic } }];
 }
 
+const RETRY_WINDOW_MS = 60_000;
+
+function retryAfterMs(value, now) {
+  if (!value) return undefined;
+  if (/^\d+(?:\.\d+)?$/.test(value.trim())) return Number(value) * 1000;
+  const date = Date.parse(value);
+  return Number.isFinite(date) ? Math.max(0, date - now) : undefined;
+}
+
+async function requestWithBackoff(request, { signal, failoverOnRateLimit, retryClock }) {
+  const { now, wait } = retryClock;
+  let until;
+  let backoff = 1000;
+  while (true) {
+    signal.throwIfAborted();
+    try { return await request(); } catch (error) {
+      signal.throwIfAborted();
+      const status = error?.statusCode;
+      if (status !== 503 && status !== 529 && (status !== 429 || failoverOnRateLimit)) throw error;
+      const at = now();
+      until ??= at + RETRY_WINDOW_MS;
+      const delay = Math.max(250, retryAfterMs(error.responseHeaders?.['retry-after'], at) ?? backoff);
+      if (at + delay > until) throw error;
+      await wait(delay, undefined, { signal });
+      if (now() > until) throw error;
+      backoff = Math.min(backoff * 2, 10_000);
+    }
+  }
+}
+
 /**
  * One model step. Returns the AI SDK result, or a value of the same shape from a mock. `tools` are definitions
  * without a way to run them: the agent loop validates and executes every call itself.
  */
 export async function generateStep({
-  record, config, env = process.env, prompt, messages, system, tools = [], signal, timeoutMs, generateText: callGenerateText = generateText,
+  record, config, env = process.env, prompt, messages, system, tools = [], signal, timeoutMs, failoverOnRateLimit = false,
+  generateText: callGenerateText = generateText, retryClock = { now: Date.now, wait: sleep },
 }) {
   if (isMockRecord(record)) return generateMock({ record, prompt, messages, system, signal });
   const deadline = timeoutMs ?? resolveRequestTimeoutMs(config, env);
@@ -222,9 +254,9 @@ export async function generateStep({
   });
   try {
     controller.signal.throwIfAborted();
-    const result = await callGenerateText({
+    const options = {
       model: createModel(record, config, env),
-      // The SDK also retries some failures that can occur after sending. Only the pool may fail over.
+      // The SDK also retries ambiguous transport failures. Only retry explicit overload responses here.
       maxRetries: 0,
       messages: record.miniplayer.sdk === 'anthropic' ? markForCache(messages, tools) : messages,
       ...(system !== undefined ? { system } : {}),
@@ -234,6 +266,9 @@ export async function generateStep({
       // Anthropic requires a limit, and the SDK only knows the one of models older than itself.
       ...(record.miniplayer.sdk === 'anthropic' && record.context_window?.output_tokens ? { maxOutputTokens: record.context_window.output_tokens } : {}),
       abortSignal: controller.signal,
+    };
+    const result = await requestWithBackoff(() => callGenerateText(options), {
+      signal: controller.signal, failoverOnRateLimit, retryClock,
     });
     // Explicit cancellation is never a successful result, even if a backend ignored it.
     signal?.throwIfAborted();

@@ -9,7 +9,7 @@ import { assistantMessage, contextEntries, currentSystem, failedAssistantMessage
 import { writeSessionNotes } from './notes.js';
 import { createPolicy } from './permissions.js';
 import { isMockRecord } from './mock.js';
-import { generateFromPool } from './pool.js';
+import { generateFromPool, MODEL_SELECTION_HINT } from './pool.js';
 import { generateStep } from './providers.js';
 import { createRedactor } from './redact.js';
 import { BlockedModelError, resolveCallableModel } from './selector.js';
@@ -86,7 +86,7 @@ export class Agent {
           ? await generateFromPool(candidates, candidate => {
             record = candidate.record;
             this.runtime.info?.(`model: ${this.redact(candidate.selector)}`);
-            return this.request(record, text, signal);
+            return this.request(record, text, signal, { failoverOnRateLimit: true });
           }, { signal, debug: message => this.runtime.debug?.(this.redact(message)) })
           : await this.request(record, text, signal);
         signal?.throwIfAborted();
@@ -131,7 +131,7 @@ export class Agent {
         requireTools: this.tools.some(tool => this.policy.allowed(tool.name)),
       });
       if (candidates.length) return candidates;
-      throw new MiniplayerError('No usable catalog model. Specify -m/--model, or check credentials and local models with miniplayer models --routed.');
+      throw new MiniplayerError(`No usable catalog default. ${MODEL_SELECTION_HINT}`);
     }
     const source = this.selector !== undefined ? 'the -m/--model option' : `session "${this.transcript.id}"`;
     let selection;
@@ -203,10 +203,10 @@ export class Agent {
     return generate({ config: this.config, env: this.runtime.env, timeoutMs: this.timeoutMs, ...options });
   }
 
-  request(record, prompt, signal) {
+  request(record, prompt, signal, options) {
     const { text, tools } = this.systemFor(record);
     return this.generate({
-      record, prompt, tools, signal,
+      ...options, record, prompt, tools, signal,
       ...(text ? { system: text } : {}),
       messages: toModelMessages(this.items().map((item) => item.message), { record, tools: tools.length > 0 }),
     });

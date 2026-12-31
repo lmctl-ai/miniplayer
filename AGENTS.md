@@ -56,7 +56,7 @@ Project knowledge lives in `durable-memory/`. Start at `durable-memory/index.md`
   keyless. Do not add provider knowledge.
 - Model ids are always `<provider>/<model>` (`src/selector.js`). A listed `miniplayer.id` matches; an unlisted model of a routed
   provider passes through, except when lmprice supplies a blocked record. The catalog supplies both blocks and the default
-  pool (`src/selection.js`); never hard-code a real model ID. Without `-m`, a saved session keeps its model rather than
+  pool via `miniplayer.default` (`src/selection.js`); never hard-code a real model ID. Without `-m`, a saved session keeps its model rather than
   entering the default pool. Config `model`, `pool`, `poolOrdered` and `aliases` are ignored with a notice.
 - `llmproxy/<provider>/<model>` is handled before the catalog (`createProxyRecord`, `proxyRoute`): address from
   `LLMPROXY_URL`, key from `LLMPROXY_KEY`, with fallbacks to `provider.llmproxy.baseURL` and `provider.llmproxy.apiKey`.
