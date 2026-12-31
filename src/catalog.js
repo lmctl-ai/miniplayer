@@ -290,6 +290,7 @@ export function suggestModelIds(records, selector, limit = 5) {
   const wanted = selector.toLowerCase();
   const name = wanted.slice(wanted.lastIndexOf('/') + 1);
   if (!name) return [];
+  const hidden = blockedModelIds(records);
   const rank = ({ id, model }) => {
     const known = model.toLowerCase();
     if (known === wanted) return 0;
@@ -298,7 +299,7 @@ export function suggestModelIds(records, selector, limit = 5) {
     return known.includes(name) ? 3 : null;
   };
   return records
-    .filter((record) => record?.miniplayer?.id && record.miniplayer.model)
+    .filter((record) => record?.miniplayer?.id && record.miniplayer.model && !hidden.has(record.miniplayer.id))
     .map(({ miniplayer }) => ({ id: miniplayer.id, rank: rank(miniplayer) }))
     .filter((entry) => entry.rank !== null)
     .sort((a, b) => a.rank - b.rank || a.id.length - b.id.length || (a.id < b.id ? -1 : 1))
@@ -308,8 +309,10 @@ export function suggestModelIds(records, selector, limit = 5) {
 
 export function listChatModels(records, filters = {}) {
   const maxInputPrice = filters.maxInputPrice;
+  const hidden = filters.all ? null : blockedModelIds(records);
   return records.filter((record) => {
     if (record.mode !== 'chat') return false;
+    if (hidden && (record.blocked || (hidden.size && (hidden.has(catalogSelector(record)) || hidden.has(displayedModelId(record)))))) return false;
     if (filters.source && record.source !== filters.source) return false;
     if (filters.provider && record.provider !== filters.provider) return false;
     if (maxInputPrice !== undefined) {
@@ -323,3 +326,19 @@ export function listChatModels(records, filters = {}) {
 export function modelListId(record) {
   return record.gateway_id ?? record.vendor_model_id ?? record.source_model_id ?? record.canonical_slug;
 }
+
+/** Recover a catalog identity for tombstones after lmprice removes their routing metadata. */
+export function catalogSelector(record) {
+  if (record.miniplayer?.id) return record.miniplayer.id;
+  if (record.source === 'openrouter' && record.gateway_id) return `openrouter/${record.gateway_id}`;
+  const model = record.vendor_model_id ?? record.source_model_id ?? record.canonical_slug;
+  if (typeof record.provider !== 'string' || typeof model !== 'string' || !model) return undefined;
+  return model.startsWith(`${record.provider}/`) ? model : `${record.provider}/${model}`;
+}
+
+export function blockedModel(records, id) {
+  return records.find(record => record?.blocked && catalogSelector(record) === id)?.blocked;
+}
+
+export const blockedModelIds = records => new Set(records.filter(record => record?.blocked).map(catalogSelector).filter(Boolean));
+export const displayedModelId = record => record.miniplayer?.id ?? (record.blocked ? catalogSelector(record) : undefined) ?? modelListId(record);

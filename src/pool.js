@@ -1,6 +1,7 @@
+import { configPath } from './config.js';
 import { MiniplayerError } from './errors.js';
 import { hasProviderCredential } from './providers.js';
-import { resolveCallableModel } from './selector.js';
+import { BlockedModelError, resolveCallableModel } from './selector.js';
 import { resolveSelectionSource, shuffled } from './selection.js';
 
 function describeCandidates(candidates, suffix = '') {
@@ -11,26 +12,32 @@ function describeCandidates(candidates, suffix = '') {
 
 export function createExecutionPlan({
   explicitSelector,
+  explicitSource = 'the -m/--model option',
   config = {},
   records,
   env = process.env,
   random = Math.random,
+  redact = text => text,
 }) {
   const selection = resolveSelectionSource(explicitSelector, config);
+  const file = `configuration file "${configPath(env)}"`;
+  const source = selection.source === 'flag' ? explicitSource : selection.source === 'built-in-pool' ? 'the built-in pool' : file;
   const unique = new Map();
   const skipped = [];
   for (const selector of selection.selectors) {
     let resolved;
     try {
-      resolved = resolveCallableModel(records, selector, config.aliases);
+      resolved = resolveCallableModel(records, selector, config.aliases, { source, aliasSource: file });
     } catch (error) {
+      const blocked = error instanceof BlockedModelError;
+      if (blocked) error.message = redact(error.message);
       if (!selection.pool) throw error;
-      skipped.push({ selector, reason: error.message });
+      skipped.push({ selector, reason: error.message, ...(blocked ? { blocked: true } : {}) });
       continue;
     }
-    const { record, selector: resolvedSelector } = resolved;
+    const { record, selector: resolvedSelector, notice } = resolved;
     if (!unique.has(record.record_id)) {
-      unique.set(record.record_id, { selector, resolvedSelector, record });
+      unique.set(record.record_id, { selector, resolvedSelector, record, ...(notice ? { notice } : {}) });
     }
   }
   const resolved = [...unique.values()];
@@ -133,10 +140,11 @@ export async function generateFromSelection({ plan, generate, signal, debug, war
   signal?.throwIfAborted();
   if (!plan.pool) return generate(plan.candidates[0]);
 
-  if (plan.source === 'config-pool' && plan.skipped.length > 0) {
-    warn?.(`config pool skipped: ${describeCandidates(plan.skipped)}`);
+  const otherSkips = plan.skipped.filter(candidate => !candidate.blocked);
+  if (plan.source === 'config-pool' && otherSkips.length > 0) {
+    warn?.(`config pool skipped: ${describeCandidates(otherSkips)}`);
   } else {
-    for (const candidate of plan.skipped) {
+    for (const candidate of otherSkips) {
       debug?.(`skipping pool model "${candidate.selector}": ${candidate.reason}`);
     }
   }
@@ -155,6 +163,10 @@ export async function generateFromSelection({ plan, generate, signal, debug, war
     }
   }
 
+  if (plan.candidates.length === 0) {
+    const blocked = plan.skipped.filter(candidate => candidate.blocked);
+    if (blocked.length) throw new BlockedModelError(blocked.map(candidate => candidate.reason).join(' '));
+  }
   const tried = describeCandidates(failedOver, ' (failover error)');
   const skipped = describeCandidates(plan.skipped);
   throw new MiniplayerError(`Provider pool exhausted; tried: ${tried}; skipped: ${skipped}`);

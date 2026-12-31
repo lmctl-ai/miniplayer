@@ -360,6 +360,8 @@ miniplayer models --source openrouter --provider deepseek --max-input-price 1
 miniplayer models --routed --provider anthropic     # id, provider, key_set (yes | no | keyless)
 ```
 
+Blocked old model IDs are hidden unless you pass `models --all`; selecting one reports its replacement and where it was set, without switching to the replacement. An old ID with no direct route fails locally, while `llmproxy/` warns and lets the proxy decide.
+
 List providers with their route and whether the key env var is set right now (never its value):
 
 ```sh

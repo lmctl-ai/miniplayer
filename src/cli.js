@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises';
 
 import { serveAcp } from './acp.js';
 import { Agent, isMockId } from './agent-loop.js';
-import { loadCatalog, listChatModels, modelListId } from './catalog.js';
+import { blockedModelIds, displayedModelId, loadCatalog, listChatModels } from './catalog.js';
 import { buildClassificationPrompt, parseClassificationOutput } from './classifier.js';
 import { loadConfig } from './config.js';
 import { MiniplayerError } from './errors.js';
@@ -19,7 +19,7 @@ export const HELP = `Usage:
   miniplayer acp [-m|--model <id>] [--no-tools] [--permissions <level>]
   miniplayer run [-m|--model <id>] [--wrapup|--no-wrapup] [--session new|<id>] [--json] [prompt]
   miniplayer classify [-m|--model <id>] [--file <path>]
-  miniplayer models [--routed] [--source openrouter|litellm] [--provider <name>] [--max-input-price <number>] [--json]
+  miniplayer models [--routed] [--all] [--source openrouter|litellm] [--provider <name>] [--max-input-price <number>] [--json]
   miniplayer providers [--json]
   miniplayer sessions [--json]
   miniplayer --version
@@ -147,6 +147,8 @@ function parseModelsArgs(args) {
       index += 1;
     } else if (arg === '--routed') {
       filters.routed = true;
+    } else if (arg === '--all') {
+      filters.all = true;
     } else if (arg === '--json') {
       filters.json = true;
     } else if (arg === '--max-input-price') {
@@ -210,7 +212,7 @@ export function formatModelTable(records) {
   const rows = [['id', 'provider', 'context_total', 'input_per_1m', 'output_per_1m']];
   for (const record of records) {
     rows.push([
-      record.miniplayer?.id ?? modelListId(record),
+      displayedModelId(record),
       record.provider,
       record.context_window?.total_tokens,
       record.pricing?.input_per_1m_tokens,
@@ -380,8 +382,9 @@ async function modelsCommand(args, io, runtime) {
   const filters = parseModelsArgs(args);
   const records = await runtime.loadCatalog();
   if (filters.routed) {
+    const hidden = filters.all ? null : blockedModelIds(records);
     const routes = records
-      .filter((record) => record.miniplayer?.id && record.mode === 'chat')
+      .filter((record) => record.miniplayer?.id && record.mode === 'chat' && !hidden?.has(record.miniplayer.id))
       .map((record) => ({ ...record.miniplayer, key_set: keyState(record.miniplayer.key_env, runtime.env) }))
       .filter((route) => !filters.provider || route.provider === filters.provider)
       .sort(byText('id'));
@@ -396,7 +399,7 @@ async function modelsCommand(args, io, runtime) {
   const models = listChatModels(records, filters);
   if (filters.json) {
     io.stdout.write(`${JSON.stringify(models.map((record) => ({
-      id: record.miniplayer?.id ?? modelListId(record),
+      id: displayedModelId(record),
       provider: record.provider,
       context_total: record.context_window?.total_tokens ?? null,
       input_per_1m: record.pricing?.input_per_1m_tokens ?? null,

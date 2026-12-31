@@ -4,6 +4,7 @@ import { statSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 
 import { Agent, isMockId } from './agent-loop.js';
+import { BlockedModelError } from './selector.js';
 import { Transcript, contentText, sessionsDirectory } from './transcript.js';
 import { readPackageVersion } from './version.js';
 
@@ -70,6 +71,7 @@ export class AcpAgent {
         config: mock ? {} : (await this.runtime.loadConfig(undefined, this.runtime.env) ?? {}),
         loadRecords: mock ? async () => [] : () => this.records(),
         contextFiles: this.contextFiles, permissions: this.permissions, tools: this.tools,
+        onModelNotice: text => this.update(transcript.id, { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text } }),
       }).prepare();
       this.loaded.set(transcript.id, agent);
     } catch (error) { throw invalid(error.message); }
@@ -139,6 +141,7 @@ export class AcpAgent {
       return { stopReason: 'end_turn' };
     } catch (error) {
       if (controller.signal.aborted) return { stopReason: 'cancelled' };
+      if (error instanceof BlockedModelError) this.runtime.warn?.(error.message);
       throw error;
     } finally { this.active.delete(sessionId); }
   }

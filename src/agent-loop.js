@@ -11,6 +11,7 @@ import { isMockRecord } from './mock.js';
 import { createExecutionPlan, generateFromSelection } from './pool.js';
 import { generateStep } from './providers.js';
 import { createRedactor } from './redact.js';
+import { blockedSelection } from './selector.js';
 import { createTools, toolArguments } from './tools/index.js';
 import { resolveToolPath } from './tools/paths.js';
 import { MAX_BYTES } from './tools/truncate.js';
@@ -24,8 +25,8 @@ export class Agent {
    * `system` replaces the whole prompt. `tools: false` means none are declared and tool history is sent as text.
    * `loadRecords` is called once, at the first turn.
    */
-  constructor({ runtime, config = {}, loadRecords, transcript, selector, system, bare = false, tools = !bare, permissions, contextFiles, timeoutMs }) {
-    Object.assign(this, { runtime, config, loadRecords, transcript, selector, system, bare, permissions, contextFiles, timeoutMs });
+  constructor({ runtime, config = {}, loadRecords, transcript, selector, system, bare = false, tools = !bare, permissions, contextFiles, timeoutMs, onModelNotice }) {
+    Object.assign(this, { runtime, config, loadRecords, transcript, selector, system, bare, permissions, contextFiles, timeoutMs, onModelNotice });
     this.cwd = transcript.cwd;
     this.tools = tools ? createTools(config) : [];
     this.warned = new Set();
@@ -109,16 +110,32 @@ export class Agent {
 
   /** -m, else the model this session last used (with the rest of its pool behind it), else the configured selection. */
   plan() {
-    const options = { config: this.config, records: this.records, env: this.runtime.env, random: this.runtime.random };
+    const options = { config: this.config, records: this.records, env: this.runtime.env, random: this.runtime.random, redact: this.redact };
     const last = this.transcript.lastModel;
     if (this.selector !== undefined || last === undefined) return createExecutionPlan({ ...options, explicitSelector: this.selector });
+    const sessionSelection = { ...options, explicitSelector: last, explicitSource: `session "${this.transcript.id}"` };
+    if (blockedSelection(this.records, last)) return createExecutionPlan(sessionSelection);
     const plan = createExecutionPlan(options);
     const isLast = ({ resolvedSelector }) => resolvedSelector === last;
-    if (!plan.pool || !plan.candidates.some(isLast)) return createExecutionPlan({ ...options, explicitSelector: last });
+    if (!plan.pool || !plan.candidates.some(isLast)) return createExecutionPlan(sessionSelection);
     return { ...plan, candidates: [...plan.candidates.filter(isLast), ...plan.candidates.filter((candidate) => !isLast(candidate))] };
   }
 
+  modelNotice(notice, selector) {
+    const key = `blocked:${selector}`;
+    if (!notice || this.warned.has(key)) return;
+    this.warned.add(key);
+    const message = this.redact(notice);
+    this.runtime.warn?.(message);
+    this.onModelNotice?.(message);
+  }
+
   select(plan, generate, signal) {
+    for (const candidate of plan.candidates) this.modelNotice(candidate.notice, candidate.resolvedSelector);
+    for (const skipped of plan.skipped) {
+      if (skipped.blocked && plan.candidates.length) this.modelNotice(skipped.reason, skipped.selector);
+      else this.modelNotice(skipped.notice, skipped.resolvedSelector);
+    }
     return generateFromSelection({ plan, generate, signal, debug: this.runtime.debug, warn: this.runtime.warn });
   }
 
