@@ -8,7 +8,7 @@ import { Readable } from 'node:stream';
 import test from 'node:test';
 import { bin, marked, readSessions, routed, spawnTestChild, tempDir } from './helpers.js';
 import { main } from '../src/index.js';
-import { formatToolTrace, WRAP_UP_PROMPT } from '../src/cli.js';
+import { formatToolTrace, formatUsageTrace, formatUsd, WRAP_UP_PROMPT } from '../src/cli.js';
 
 function scriptedIo(lines = [], { isTTY = false } = {}) {
   let stdout = '';
@@ -187,4 +187,38 @@ test('non-TTY stdin with no args behaves as run reading stdin', async () => {
 
   assert.equal(exitCode, 0);
   assert.ok(io.output().stdout.includes('processed:piped stdin input'));
+});
+
+test('chat prints context size and cumulative session cost on stderr after each turn', async (t) => {
+  assert.equal(formatUsd(0), '$0.00');
+  assert.equal(formatUsd(0.0042), '$0.0042');
+  assert.equal(formatUsd(0.15), '$0.15');
+  assert.equal(formatUsd(18.4), '$18.40');
+  assert.equal(formatUsageTrace({ used: 1200, size: 200000, cost: 0.045 }), '[context: 1200/200000 tokens, cost: $0.045]\n');
+  assert.equal(formatUsageTrace({ used: 1200, size: 32768 }), '[context: 1200/32768 tokens]\n');
+
+  const io = scriptedIo(['first', 'second', '/exit'], { isTTY: false });
+  let step = 0;
+  const record = routed('openai/priced', {
+    context_window: { total_tokens: 200_000 },
+    pricing: { input_per_1m_tokens: 2, output_per_1m_tokens: 10 },
+  });
+  const code = await main(['chat', '-m', 'openai/priced', '--no-wrapup'], io, {
+    env: { MINIPLAYER_HOME: tempDir(t), OPENAI_API_KEY: 'fixture' },
+    loadConfig: async () => ({ contextFiles: false }),
+    loadCatalog: async () => [record],
+    generate: async () => {
+      step += 1;
+      return { text: `answer ${step}`, usage: { inputTokens: step * 10_000, outputTokens: 1_000 } };
+    },
+  });
+  assert.equal(code, 0, io.output().stderr);
+  assert.deepEqual(
+    io.output().stderr.trimEnd().split('\n').slice(0, 2),
+    [
+      '[context: 11000/200000 tokens, cost: $0.03]',
+      '[context: 21000/200000 tokens, cost: $0.08]',
+    ],
+  );
+  assert.match(io.output().stderr, /^session: [0-9a-f-]+$/m);
 });

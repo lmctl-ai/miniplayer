@@ -15,6 +15,23 @@ export function modelRef(record) {
 
 // ---- model result -> transcript ----------------------------------------------------------------
 
+function matchingPriceTier(record, promptTokens) {
+  const tiers = Array.isArray(record?.pricing_tiers) ? record.pricing_tiers
+    : Array.isArray(record?.api_price_tiers) ? record.api_price_tiers : [];
+  return tiers.find((tier) => {
+    if (!tier || typeof tier !== 'object') return false;
+    const range = tier.prompt_tokens;
+    if (!range) return true;
+    if (Number.isFinite(range.min) && promptTokens < range.min) return false;
+    if (Number.isFinite(range.min_exclusive) && promptTokens <= range.min_exclusive) return false;
+    if (Number.isFinite(range.max) && promptTokens > range.max) return false;
+    if (Number.isFinite(range.max_exclusive) && promptTokens >= range.max_exclusive) return false;
+    return true;
+  });
+}
+
+const TIER_FIELDS = { input: 'input', output: 'output', input_cache_read: 'cache_read', input_cache_write: 'cache_write_5m' };
+
 /** Pi's usage: `input` excludes cached tokens, `output` includes reasoning, the total is the sum of the four buckets. */
 export function normalizeUsage(result, record) {
   const usage = result.usage ?? {};
@@ -25,7 +42,9 @@ export function normalizeUsage(result, record) {
   const reasoning = count(usage.reasoningTokens);
   const input = sdk === 'anthropic' ? count(usage.inputTokens) : Math.max(0, count(usage.inputTokens) - cacheRead);
   const output = count(usage.outputTokens) + (sdk === 'google' ? reasoning : 0);
-  const price = (tokens, field) => (tokens * (record.pricing?.[`${field}_per_1m_tokens`] ?? 0)) / 1_000_000;
+  const tier = matchingPriceTier(record, input + cacheRead + cacheWrite);
+  const rate = (field) => tier?.[TIER_FIELDS[field]] ?? tier?.[`${field}_per_1m_tokens`] ?? record.pricing?.[`${field}_per_1m_tokens`] ?? 0;
+  const price = (tokens, field) => (tokens * rate(field)) / 1_000_000;
   const cost = {
     input: price(input, 'input'), output: price(output, 'output'),
     cacheRead: price(cacheRead, 'input_cache_read'), cacheWrite: price(cacheWrite, 'input_cache_write'),

@@ -44,7 +44,11 @@ Project knowledge lives in `durable-memory/`. Start at `durable-memory/index.md`
    loadable by pi's `SessionManager`. What the model sees is derived from the file on every request; repairs (unanswered calls,
    failed replies) are made in memory only. Do not add entry types or change field meanings. One writer per session.
 8. **Compaction** (`src/compaction.js`): a summary entry; nothing is removed from the file. Never cut between a tool call and its
-   result. A failed compaction is a warning, and is not tried again in the same turn.
+   result. Default threshold is the smaller of 200,000 tokens and `window - min(16384, floor(window / 4))`, staying below any
+   catalog prompt-token tier where longer prompts cost more (`compact.thresholdTokens` / `thresholdRatio` override first).
+   On HTTP 429 tokens-per-minute limits, wait for `"try again in N s"` (bounded) with a one-line stderr / ACP notice, or
+   compact first when a single request exceeds the limit. `chat` logs `[context: <used>/<size> tokens, cost: $<amount>]` on
+   stderr and `acp` emits `usage_update`. A failed compaction is a warning, and is not tried again in the same turn.
 9. **Secrets**: known key values are redacted (`src/redact.js`) from tool results and errors before they are stored, sent or
    printed. Never print a key value; name its variable.
 

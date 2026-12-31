@@ -219,6 +219,8 @@ function markForCache(messages, tools) {
 }
 
 const RETRY_WINDOW_MS = 60_000;
+const TRY_AGAIN_WINDOW_MS = 120_000;
+const MAX_TRY_AGAIN_MS = 60_000;
 
 function retryAfterMs(value, now) {
   if (!value) return undefined;
@@ -246,10 +248,58 @@ function withResponseMessage(error) {
   return error;
 }
 
-async function requestWithBackoff(request, { signal, deadlineSignal, failoverOnRateLimit, retryClock }) {
+/** Parse a wait duration from a rate-limit error message ("try again in 3.7s", "1m20s", "7h12m0s", "450ms", "a minute"). */
+export function tryAgainMs(text) {
+  if (typeof text !== 'string' || !text) return undefined;
+  if (/\b(?:try\s+again|retry)\s+(?:in|after)\s+(?:a|one)\s+minute\b/i.test(text)) return 60_000;
+  const hms = /\b(?:try\s+again|retry)\s+(?:in|after)\s+(\d+(?:\.\d+)?)\s*h(?:(?:ou)?rs?)?(?:\s*(\d+(?:\.\d+)?)\s*m(?:in(?:ute)?s?)?)?(?:\s*(\d+(?:\.\d+)?)\s*s(?:ec(?:ond)?s?)?)?\b/i.exec(text);
+  if (hms) return Math.ceil((Number(hms[1]) * 3600 + Number(hms[2] ?? 0) * 60 + Number(hms[3] ?? 0)) * 1000);
+  const minSec = /\b(?:try\s+again|retry)\s+(?:in|after)\s+(\d+(?:\.\d+)?)\s*m(?:in(?:ute)?s?)?(?:\s*(\d+(?:\.\d+)?)\s*s(?:ec(?:ond)?s?)?)?\b/i.exec(text);
+  if (minSec) return Math.ceil((Number(minSec[1]) * 60 + Number(minSec[2] ?? 0)) * 1000);
+  const ms = /\b(?:try\s+again|retry)\s+(?:in|after)\s+(\d+(?:\.\d+)?)\s*(?:ms|milliseconds?)\b/i.exec(text);
+  if (ms) return Math.ceil(Number(ms[1]));
+  const sec = /\b(?:try\s+again|retry)\s+(?:in|after)\s+(\d+(?:\.\d+)?)\s*s(?:ec(?:ond)?s?)?\b/i.exec(text);
+  if (sec) return Math.ceil(Number(sec[1]) * 1000);
+  return undefined;
+}
+
+const parseTokenCount = (raw) => {
+  if (!raw) return undefined;
+  const value = Number(raw.replaceAll(',', ''));
+  return Number.isFinite(value) && value > 0 ? value : undefined;
+};
+
+/** Inspect a 429 error for tokens-per-minute details, wait hint, and whether one request alone exceeds the limit. */
+export function parseRateLimitError(error, estimatedTokens) {
+  const text = typeof error === 'string'
+    ? error
+    : [error?.message, error?.responseBody].filter((part) => typeof part === 'string').join('\n');
+  const retryMs = tryAgainMs(text);
+  const isTpm = /\btokens?\s*(?:\/|\s+per\s+)\s*min(?:ute)?\b|\bTPM\b/i.test(text);
+  let limit;
+  let requested;
+  if (isTpm) {
+    limit = parseTokenCount(/\blimit[:=\s]+([\d,]+)(?:\s*tokens?)?\b/i.exec(text)?.[1])
+      ?? parseTokenCount(/\b([\d,]+)\s+(?:input\s+|prompt\s+)?tokens?\s*(?:\/|\s+per\s+)\s*min(?:ute)?\b/i.exec(text)?.[1]);
+    requested = parseTokenCount(/\brequested[:=\s]+([\d,]+)(?:\s*tokens?)?\b/i.exec(text)?.[1])
+      ?? parseTokenCount(/\brequest(?:ed)?\s+(?:of\s+|size\s+)?([\d,]+)\s+(?:input\s+|prompt\s+)?tokens?\b/i.exec(text)?.[1]);
+  }
+  const requestExceedsLimit = Boolean(isTpm && (
+    (limit !== undefined && requested !== undefined && requested > limit)
+    || (limit !== undefined && requested === undefined && Number.isFinite(estimatedTokens) && estimatedTokens > limit)
+    || (limit === undefined && /\brequest\s+too\s+large\b/i.test(text))
+  ));
+  return { isTpm, limit, requested, retryMs, requestExceedsLimit };
+}
+
+async function requestWithBackoff(request, {
+  signal, deadlineSignal, failoverOnRateLimit, retryClock, onRetry, estimatedTokens,
+}) {
   const { now, wait } = retryClock;
-  let until;
+  let startedAt;
+  let windowMs = RETRY_WINDOW_MS;
   let backoff = 1000;
+  let attempts = 0;
   while (true) {
     signal.throwIfAborted();
     try { return await request(); } catch (rawError) {
@@ -257,10 +307,22 @@ async function requestWithBackoff(request, { signal, deadlineSignal, failoverOnR
       signal.throwIfAborted();
       const status = error?.statusCode;
       if (status !== 503 && status !== 529 && (status !== 429 || failoverOnRateLimit)) throw error;
+      const rateLimit = status === 429 ? parseRateLimitError(error, estimatedTokens) : null;
+      if (rateLimit?.requestExceedsLimit) throw error;
       const at = now();
-      until ??= at + RETRY_WINDOW_MS;
-      const delay = Math.max(250, retryAfterMs(error.responseHeaders?.['retry-after'], at) ?? backoff);
-      if (at + delay > until) throw error;
+      startedAt ??= at;
+      const headerDelay = retryAfterMs(error.responseHeaders?.['retry-after'], at);
+      if (headerDelay === undefined && rateLimit?.retryMs !== undefined) {
+        if (rateLimit.retryMs > MAX_TRY_AGAIN_MS) throw error;
+        windowMs = Math.max(windowMs, TRY_AGAIN_WINDOW_MS);
+      }
+      attempts += 1;
+      const bodyDelay = rateLimit?.retryMs === undefined
+        ? undefined
+        : (attempts > 3 ? Math.max(rateLimit.retryMs, backoff) : rateLimit.retryMs);
+      const delay = Math.max(250, headerDelay ?? bodyDelay ?? backoff);
+      if (at + delay > startedAt + windowMs) throw error;
+      if (status === 429) onRetry?.({ status, delayMs: delay, rateLimit });
       try {
         await wait(delay, undefined, { signal });
       } catch (waitError) {
@@ -271,7 +333,6 @@ async function requestWithBackoff(request, { signal, deadlineSignal, failoverOnR
         }
         throw waitError;
       }
-      if (now() > until) throw error;
       backoff = Math.min(backoff * 2, 10_000);
     }
   }
@@ -283,7 +344,7 @@ async function requestWithBackoff(request, { signal, deadlineSignal, failoverOnR
  */
 export async function generateStep({
   record, config, env = process.env, prompt, messages, system, tools = [], signal, timeoutMs, failoverOnRateLimit = false,
-  generateText: callGenerateText = generateText, retryClock = { now: Date.now, wait: sleep },
+  onRetry, estimatedTokens, generateText: callGenerateText = generateText, retryClock = { now: Date.now, wait: sleep },
 }) {
   if (isMockRecord(record)) return generateMock({ record, prompt, messages, system, signal });
   const deadline = timeoutMs ?? resolveRequestTimeoutMs(config, env);
@@ -312,7 +373,7 @@ export async function generateStep({
       abortSignal: controller.signal,
     };
     const result = await requestWithBackoff(() => callGenerateText(options), {
-      signal: controller.signal, deadlineSignal, failoverOnRateLimit, retryClock,
+      signal: controller.signal, deadlineSignal, failoverOnRateLimit, retryClock, onRetry, estimatedTokens,
     });
     // Explicit cancellation is never a successful result, even if a backend ignored it.
     signal?.throwIfAborted();

@@ -37,6 +37,19 @@ export function formatToolTrace({ toolName, input }) {
   return `[tool] ${toolName}${rendered ? ` ${rendered}` : ''}\n`;
 }
 
+export function formatUsd(amount) {
+  if (amount === 0) return '$0.00';
+  if (amount >= 1) return `$${amount.toFixed(2)}`;
+  const fixed = amount >= 0.0001 ? amount.toFixed(4) : amount.toFixed(6);
+  const trimmed = fixed.replace(/0+$/, '');
+  if (trimmed.endsWith('.')) return `$${trimmed}00`;
+  return `$${trimmed.split('.')[1].length === 1 ? `${trimmed}0` : trimmed}`;
+}
+
+export function formatUsageTrace({ used, size, cost }) {
+  return `[context: ${used}/${size} tokens${cost === undefined ? '' : `, cost: ${formatUsd(cost)}`}]\n`;
+}
+
 function takeOption(args, index, name) {
   const value = args[index + 1];
   if (value === undefined || value.startsWith('-')) {
@@ -294,6 +307,7 @@ async function chatCommand(args, io, runtime) {
   const onEvent = (event) => {
     if (event.type === 'tool_call') io.stderr.write(formatToolTrace(event));
     if (event.type === 'text') io.stdout.write(event.text.endsWith('\n') ? event.text : `${event.text}\n`);
+    if (event.type === 'usage') io.stderr.write(formatUsageTrace(event));
   };
 
   let currentController = null;
@@ -361,7 +375,7 @@ async function chatCommand(args, io, runtime) {
 
   if (terminated) return 143;
   if (used && (options.wrapUp ?? agent.config.wrapUp ?? agent.config.durableMemory)) {
-    await wrapUp(agent, io, (event) => { if (event.type === 'tool_call') onEvent(event); });
+    await wrapUp(agent, io, (event) => { if (event.type === 'tool_call' || event.type === 'usage') onEvent(event); });
   }
   if (used) io.stderr.write(`session: ${transcript.id}\n`);
   return 0;
