@@ -3,6 +3,10 @@ import { open, readFile } from 'node:fs/promises';
 import { MAX_BYTES, MAX_LINES, formatSize, headLines } from './truncate.js';
 
 const MAX_IMAGE_BASE64 = 4.5 * 1024 * 1024;
+// A provider that refuses an image refuses every later request of the session too. Anthropic takes at most 8000 pixels a
+// side, OpenAI 30000 patches of 32 pixels.
+const MAX_IMAGE_SIDE = 8000;
+const MAX_IMAGE_PATCHES = 30_000;
 
 /** The image type by content, ignoring the file name. */
 export function imageType(bytes) {
@@ -16,11 +20,38 @@ export function imageType(bytes) {
   return null;
 }
 
+/** [width, height] from the header, or null when it cannot be read. */
+export function imageSize(bytes, type) {
+  try {
+    if (type === 'image/png') return [bytes.readUInt32BE(16), bytes.readUInt32BE(20)];
+    if (type === 'image/gif') return [bytes.readUInt16LE(6), bytes.readUInt16LE(8)];
+    if (type === 'image/webp') {
+      const format = bytes.toString('latin1', 12, 16);
+      if (format === 'VP8X') return [bytes.readUIntLE(24, 3) + 1, bytes.readUIntLE(27, 3) + 1];
+      if (format === 'VP8L') return [(bytes.readUInt32LE(21) & 0x3fff) + 1, ((bytes.readUInt32LE(21) >>> 14) & 0x3fff) + 1];
+      return [bytes.readUInt16LE(26) & 0x3fff, bytes.readUInt16LE(28) & 0x3fff];
+    }
+    // JPEG: skip the segments before the frame header.
+    for (let at = 2; bytes[at] === 0xff;) {
+      const marker = bytes[at + 1];
+      if (marker === 0xff) { at += 1; continue; }
+      if (marker >= 0xc0 && marker <= 0xcf && ![0xc4, 0xc8, 0xcc].includes(marker)) return [bytes.readUInt16BE(at + 7), bytes.readUInt16BE(at + 5)];
+      at += 2 + bytes.readUInt16BE(at + 2);
+    }
+  } catch { /* cut off */ }
+  return null;
+}
+
 async function readImage(path, mimeType, shown) {
   const note = `Read image file ${shown} [${mimeType}]`;
   const omitted = (why) => ({ content: [{ type: 'text', text: `${note}\n[Image omitted: ${why}]` }] });
   if (mimeType === 'image/bmp') return omitted('could not be converted to a supported inline image format.');
-  const data = (await readFile(path)).toString('base64');
+  const bytes = await readFile(path);
+  const [width, height] = imageSize(bytes, mimeType) ?? [0, 0];
+  if (Math.max(width, height) > MAX_IMAGE_SIDE || Math.ceil(width / 32) * Math.ceil(height / 32) > MAX_IMAGE_PATCHES) {
+    return omitted(`${width}x${height} pixels is too large for the model. Make a smaller copy or crop it, and read that.`);
+  }
+  const data = bytes.toString('base64');
   if (data.length > MAX_IMAGE_BASE64) return omitted(`larger than the ${formatSize(MAX_IMAGE_BASE64)} inline image size limit.`);
   return { content: [{ type: 'text', text: note }, { type: 'image', data, mimeType }] };
 }

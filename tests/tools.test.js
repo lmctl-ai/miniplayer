@@ -68,6 +68,23 @@ test('read: images are attached by content, not by name', async (t) => {
   assert.equal((await run('read', { path: 'not.png' })).content[0].text, 'just text');
 });
 
+test('read: an image larger than a provider takes is not attached, in every format', async (t) => {
+  const { run, file } = setup(t);
+  const u16 = (...values) => Buffer.concat(values.map((value) => { const b = Buffer.alloc(2); b.writeUInt16BE(value); return b; }));
+  const png = (width, height) => Buffer.concat([Buffer.from('\x89PNG\r\n\x1a\n\0\0\0\rIHDR', 'latin1'), u16(0, width, 0, height), Buffer.alloc(9)]);
+  const gif = Buffer.concat([Buffer.from('GIF89a'), u16(9000, 10).swap16()]);
+  const jpeg = Buffer.concat([u16(0xffd8, 0xffe0, 4, 0, 0xffc4, 4, 0, 0xffc2, 17), Buffer.from([8]), u16(10, 9000), Buffer.alloc(10)]);
+  const webp = Buffer.concat([Buffer.from('RIFF\0\0\0\0WEBPVP8X\x0a\0\0\0\0\0\0\0', 'latin1'), Buffer.from([0x27, 0x23, 0, 9, 0, 0])]);
+  for (const [name, bytes, size] of [['a.png', png(9000, 10), '9000x10'], ['b.gif', gif, '9000x10'], ['c.jpg', jpeg, '9000x10'], ['d.webp', webp, '9000x10'], ['e.png', png(7900, 7900), '7900x7900']]) {
+    file(name, bytes);
+    const { content } = await run('read', { path: name });
+    assert.equal(content.length, 1, name);
+    assert.ok(content[0].text.includes(`[Image omitted: ${size} pixels is too large`), content[0].text);
+  }
+  file('ok.png', png(2560, 1520));
+  assert.equal((await run('read', { path: 'ok.png' })).content[1].type, 'image');
+});
+
 test('write creates directories and replaces content', async (t) => {
   const { cwd, text } = setup(t);
   assert.equal(await text('write', { path: 'a/b/c.txt', content: 'x' }), 'Successfully wrote to a/b/c.txt');
