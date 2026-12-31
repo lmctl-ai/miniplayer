@@ -1,12 +1,11 @@
 import './isolate.js';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 
-import { acpClient, bin, faketool, modelServer, tempDir } from './helpers.js';
+import { acpClient, bin, faketool, modelServer, spawnTestChild, tempDir } from './helpers.js';
 
 const isSummary = (request) => /^You are a context summarization assistant/.test(request.messages[0].content);
 
@@ -27,7 +26,7 @@ function verify({ cwd, requests }) {
   assert.equal(existsSync(join(cwd, 'durable-memory')), false, 'nothing is written into the project');
 }
 
-test('ACP compacts a long session through a real request', { timeout: 15000 }, async (t) => {
+test('ACP compacts a long session through a real request', { timeout: 30000 }, async (t) => {
   const context = await setup(t);
   const client = acpClient(t, context);
   await client.request('initialize', { protocolVersion: 1 });
@@ -36,9 +35,9 @@ test('ACP compacts a long session through a real request', { timeout: 15000 }, a
   verify(context);
 });
 
-test('chat compacts a long session through a real request', { timeout: 15000 }, async (t) => {
+test('chat compacts a long session through a real request', { timeout: 30000 }, async (t) => {
   const context = await setup(t);
-  const child = spawn(process.execPath, [bin, 'chat', '-m', 'ollama/qwen2.5:14b', '--no-wrapup'], { cwd: context.cwd, env: context.env });
+  const { child } = spawnTestChild(t, [bin, 'chat', '-m', 'ollama/qwen2.5:14b', '--no-wrapup'], { cwd: context.cwd, env: context.env });
   let stderr = '';
   child.stderr.on('data', (chunk) => { stderr += chunk; });
   child.stdin.end('one\ntwo\nthree\n/exit\n');

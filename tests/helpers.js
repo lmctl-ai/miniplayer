@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
+import { signalGroup } from '../src/external-tools.js';
 
 export const bin = fileURLToPath(new URL('../bin/miniplayer.js', import.meta.url));
 export const catalog = fileURLToPath(new URL('./fixtures/catalog.json', import.meta.url));
@@ -44,9 +45,43 @@ export function readSessions(home) {
   });
 }
 
+// Windows won't remove a child process's working directory. Clean up dependent
+// fixtures first, and still run every cleanup when one of them fails.
+const cleanupStacks = new WeakMap();
+function defer(t, cleanup) {
+  let stack = cleanupStacks.get(t);
+  if (!stack) {
+    cleanupStacks.set(t, stack = []);
+    t.after(async () => {
+      const errors = [];
+      for (const dispose of stack.reverse()) {
+        try { await dispose(); } catch (error) { errors.push(error); }
+      }
+      if (errors.length) throw new AggregateError(errors, errors.map(error => error.message).join('; '));
+    });
+  }
+  stack.push(cleanup);
+}
+
+export function spawnTestChild(t, args, options = {}) {
+  const child = spawn(process.execPath, args, { ...options, detached: process.platform !== 'win32' });
+  child.stdin?.on('error', () => {}); // the child may exit before the last write
+  const closed = once(child, 'close').then(([code]) => code);
+  closed.catch(() => {}); // the caller or teardown observes a failed spawn
+  let closing;
+  const close = () => closing ??= (async () => {
+    if (child.exitCode !== null || child.signalCode !== null) return closed;
+    child.stdin?.end(); // clean EOF is the normal ACP/REPL shutdown on every OS
+    const fallback = setTimeout(() => signalGroup(child, 'SIGKILL'), 2000);
+    try { return await closed; } finally { clearTimeout(fallback); }
+  })();
+  defer(t, close);
+  return { child, close };
+}
+
 export function tempDir(t) {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'miniplayer-test-')));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  defer(t, () => rmSync(dir, { recursive: true, force: true, maxRetries: 5 }));
   return dir;
 }
 
@@ -85,35 +120,48 @@ export async function modelServer(t, reply) {
   });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
-  t.after(() => { server.closeAllConnections(); return new Promise((resolve) => server.close(resolve)); });
+  defer(t, () => { server.closeAllConnections(); return new Promise((resolve) => server.close(resolve)); });
   return { requests, env: { ...process.env, MINIPLAYER_CATALOG: catalog, OLLAMA_HOST: `http://127.0.0.1:${server.address().port}` } };
 }
 
 /** `miniplayer acp` as a child process with a small JSON-RPC client. */
 export function acpClient(t, { env, cwd, args = ['-m', 'ollama/qwen2.5:14b'] }) {
-  const child = spawn(process.execPath, [bin, 'acp', ...args], { cwd, env, stdio: ['pipe', 'pipe', 'pipe'] });
+  const { child, close } = spawnTestChild(t, [bin, 'acp', ...args], { cwd, env, stdio: ['pipe', 'pipe', 'pipe'] });
   const pending = new Map();
   const updates = [];
   let nextId = 0;
   let stderr = '';
+  let failed;
+  function fail(error) {
+    failed ??= error;
+    for (const { reject, timer } of pending.values()) {
+      clearTimeout(timer);
+      reject(failed);
+    }
+    pending.clear();
+  }
   child.stderr.on('data', (chunk) => { stderr += chunk; });
+  child.on('error', fail);
+  child.on('close', (code) => fail(new Error(`ACP exited ${code}: ${stderr}`)));
   createInterface({ input: child.stdout }).on('line', (line) => {
-    const message = JSON.parse(line);
-    if (message.method) { updates.push(message.params.update); return; }
-    const { resolve, reject } = pending.get(message.id);
-    pending.delete(message.id);
-    if (message.error) reject(new Error(message.error.message));
-    else resolve(message.result);
+    try {
+      const message = JSON.parse(line);
+      if (message.method) { updates.push(message.params.update); return; }
+      const call = pending.get(message.id);
+      if (!call) return; // a late reply after a request has timed out
+      pending.delete(message.id);
+      clearTimeout(call.timer);
+      if (message.error) call.reject(new Error(message.error.message));
+      else call.resolve(message.result);
+    } catch (error) { fail(error); }
   });
-  const exited = once(child, 'exit').then(([code]) => {
-    for (const { reject } of pending.values()) reject(new Error(`ACP exited ${code}: ${stderr}`));
-  });
-  t.after(() => { child.kill('SIGTERM'); return exited; });
   const request = (method, params = {}) => new Promise((resolve, reject) => {
-    nextId += 1;
-    pending.set(nextId, { resolve, reject });
-    child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: nextId, method, params })}\n`);
+    if (failed) { reject(failed); return; }
+    const id = ++nextId;
+    const timer = setTimeout(() => fail(new Error(`ACP request ${method} timed out: ${stderr}`)), 10000);
+    pending.set(id, { resolve, reject, timer });
+    child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`, error => { if (error) fail(error); });
   });
   const prompt = (sessionId, text) => request('session/prompt', { sessionId, prompt: [{ type: 'text', text }] });
-  return { child, updates, request, prompt };
+  return { child, close, updates, request, prompt };
 }

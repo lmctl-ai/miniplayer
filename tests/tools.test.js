@@ -1,6 +1,6 @@
 import './isolate.js';
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -287,44 +287,48 @@ test('arguments are repaired where the intent is clear, and refused otherwise', 
   assert.throws(() => args('read', {}, { argumentsError: 'arguments are not a JSON object: {' }), /Invalid arguments for tool "read"/);
 });
 
-test('bash: output, exit codes and environment', { skip: windows }, async (t) => {
+test('bash: output, exit codes and environment', async (t) => {
   const { cwd, run, text } = setup(t);
-  assert.equal(await text('bash', { command: 'echo out; echo err >&2; pwd' }), `out\nerr\n${cwd}`);
+  const [stdout, stderr, workingDirectory] = (await text('bash', {
+    command: `echo out; echo err >&2; pwd${windows ? ' -W' : ''}`,
+  })).split('\n');
+  assert.deepEqual([stdout, stderr], ['out', 'err']);
+  assert.equal(realpathSync(workingDirectory), realpathSync(cwd));
   assert.equal(await text('bash', { command: 'true' }), '(no output)');
   const failed = await run('bash', { command: 'echo no; exit 3' });
   assert.deepEqual([failed.isError, failed.content[0].text], [true, 'no\n\nCommand exited with code 3']);
-  assert.match(await text('bash', { command: 'kill -9 $$' }), /Command exited with code 137/);
+  if (!windows) assert.match(await text('bash', { command: 'kill -9 $$' }), /Command exited with code 137/);
   await assert.rejects(run('bash', { command: 'true', timeout: 0 }), /Invalid timeout/);
   await assert.rejects(run('bash', { command: 'true' }, { cwd: join(cwd, 'gone') }), /Working directory does not exist/);
 });
 
-test('bash: long output keeps the end and saves everything privately', { skip: windows }, async (t) => {
+test('bash: long output keeps the end and saves everything privately', async (t) => {
   const { text } = setup(t);
   const lines = await text('bash', { command: 'seq 1 5000' });
   const [, path] = /\n\n\[Showing lines 3001-5000 of 5000\. Full output: (.*)\]$/.exec(lines);
   t.after(() => rmSync(path));
   assert.match(lines, /^3001\n/);
   assert.equal(readFileSync(path, 'utf8').split('\n').length, 5001);
-  assert.equal(statSync(path).mode & 0o777, 0o600);
+  if (!windows) assert.equal(statSync(path).mode & 0o777, 0o600);
   const long = await text('bash', { command: "head -c 300000 /dev/zero | tr '\\0' x" });
   const [, longPath] = /^x{51200}\n\n\[Showing last 50\.0KB of line 1 \(line is 293\.0KB\)\. Full output: (.*)\]$/.exec(long);
   t.after(() => rmSync(longPath));
 });
 
-test('bash: timeout and cancel kill the whole process group and keep the output', { skip: windows, timeout: 20_000 }, async (t) => {
+test('bash: timeout and cancel kill the whole process group and keep the output', { timeout: 20000 }, async (t) => {
   const { cwd, run } = setup(t);
-  const slow = `(sleep 2; touch ${join(cwd, 'survived')}) & echo started; sleep 30`;
+  const slow = '(sleep 3; touch survived) & echo started; sleep 30';
   const timedOut = await run('bash', { command: slow, timeout: 0.3 });
   assert.deepEqual([timedOut.isError, timedOut.content[0].text], [true, 'started\n\nCommand timed out after 0.3 seconds']);
   const controller = new AbortController();
   setTimeout(() => controller.abort(), 300);
   const aborted = await run('bash', { command: slow }, { signal: controller.signal });
   assert.equal(aborted.content[0].text, 'started\n\nCommand aborted');
-  await new Promise((resolve) => setTimeout(resolve, 2200));
+  await new Promise((resolve) => setTimeout(resolve, 3200));
   assert.equal(existsSync(join(cwd, 'survived')), false);
 });
 
-test('bash returns although a background process keeps the pipes open', { skip: windows, timeout: 5000 }, async (t) => {
+test('bash returns although a background process keeps the pipes open', { timeout: 5000 }, async (t) => {
   const { text } = setup(t);
   assert.equal(await text('bash', { command: 'sleep 6 & echo done' }), 'done');
 });

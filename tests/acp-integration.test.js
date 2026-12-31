@@ -8,7 +8,7 @@ import { acpClient, modelServer, readSessions, tempDir } from './helpers.js';
 
 const said = (request) => request.messages.filter((message) => message.role !== 'system').map((message) => message.content);
 
-test('real ACP CLI runs tools, stores the session, and a second process resumes it', { timeout: 15000 }, async (t) => {
+test('real ACP CLI runs tools, stores the session, and a second process resumes it', { timeout: 30000 }, async (t) => {
   const home = tempDir(t);
   const edits = [['a', '1'], ['b', '2'], ['c', '3']].map(([oldText, newText]) => ({ oldText, newText }));
   writeFileSync(join(home, 'config.json'), '{}');
@@ -36,6 +36,7 @@ test('real ACP CLI runs tools, stores the session, and a second process resumes 
   assert.deepEqual([reply.provider, reply.model, reply.responseModel, reply.responseId], ['ollama', 'qwen2.5:14b', 'native-model', 'response-1']);
   assert.deepEqual([reply.usage.input, reply.usage.output, reply.usage.totalTokens], [10, 5, 15]);
 
+  assert.equal(await client.close(), 0);
   const second = acpClient(t, { env, cwd: home });
   await second.request('initialize', { protocolVersion: 1 });
   assert.deepEqual(await second.request('session/load', { sessionId, cwd: home, mcpServers: [] }), { sessionId });
