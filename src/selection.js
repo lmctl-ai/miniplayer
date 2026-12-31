@@ -1,5 +1,7 @@
 import { blockedModelIds } from './catalog.js';
-import { createRoutedPassthroughRecord, resolveProviderRoute } from './providers.js';
+import {
+  createProxyRecord, createRoutedPassthroughRecord, hasProxyCredentials, PROXY_PROVIDER, resolveProviderRoute,
+} from './providers.js';
 
 const priceOf = (record) => {
   const { input_per_1m_tokens: input, output_per_1m_tokens: output } = record.pricing ?? {};
@@ -30,25 +32,41 @@ async function localModels(baseURL, fetchImpl, signal) {
   }
 }
 
-/** Use lmprice defaults, except for a local server with a single installed model. */
+function proxyDefaultRecord(record) {
+  try {
+    return createProxyRecord(`${PROXY_PROVIDER}/${record.miniplayer.id}`, [record]);
+  } catch {
+    return null;
+  }
+}
+
+/** Use lmprice defaults (directly or through llmproxy), except for a local server with a single installed model. */
 export async function catalogPool(records, { config = {}, env = process.env, fetchImpl = globalThis.fetch, signal, requireTools = true } = {}) {
   signal?.throwIfAborted();
   if (!records.some(isDefault)) return [];
   const blocked = blockedModelIds(records);
   const usable = record => !blocked.has(record.miniplayer.id)
     && !(requireTools && record.capabilities?.supports_function_calling === false);
-  const candidates = [];
+  const proxyReady = hasProxyCredentials(config, env);
+  const envCandidates = [];
+  const configCandidates = [];
+  const proxied = [];
   const locals = new Map();
   const listed = new Map();
   for (const record of records) {
     const spec = record.miniplayer;
     if (!spec?.id) continue;
     listed.set(spec.id, record);
-    if (spec.key_env && (!isDefault(record) || !env[spec.key_env])) continue;
     let route;
     try { route = resolveProviderRoute(record, config, env); } catch { continue; }
     if (route.requiresApiKey) {
-      if (isDefault(record) && env[route.envKey] && usable(record)) candidates.push(record);
+      if (!isDefault(record) || !usable(record)) continue;
+      if (route.envKey && env[route.envKey]) envCandidates.push(record);
+      else if (route.apiKey) configCandidates.push(record);
+      else if (proxyReady) {
+        const proxyRecord = proxyDefaultRecord(record);
+        if (proxyRecord) proxied.push(proxyRecord);
+      }
     } else if (route.kind === 'openai-compatible' && route.baseURL && (!locals.has(spec.provider) || isDefault(record))) {
       locals.set(spec.provider, { record, route });
     }
@@ -71,6 +89,8 @@ export async function catalogPool(records, { config = {}, env = process.env, fet
     return passthrough && usable(singleton) ? { ...singleton, miniplayer: passthrough.miniplayer } : null;
   }));
   signal?.throwIfAborted();
-  return [...candidates, ...local.filter(Boolean)].sort((a, b) => priceOf(a) - priceOf(b))
+  const direct = [...envCandidates, ...local.filter(Boolean)];
+  const chosen = direct.length ? direct : configCandidates.length ? configCandidates : proxied;
+  return chosen.sort((a, b) => priceOf(a) - priceOf(b))
     .map(record => ({ record, selector: record.miniplayer.id }));
 }

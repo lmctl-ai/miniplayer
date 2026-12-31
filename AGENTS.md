@@ -60,11 +60,16 @@ Project knowledge lives in `durable-memory/`. Start at `durable-memory/index.md`
   entering the default pool. Config `model`, `pool`, `poolOrdered` and `aliases` are ignored with a notice.
 - `llmproxy/<provider>/<model>` is handled before the catalog (`createProxyRecord`, `proxyRoute`): address from
   `LLMPROXY_URL`, key from `LLMPROXY_KEY`, with fallbacks to `provider.llmproxy.baseURL` and `provider.llmproxy.apiKey`.
-  Never fall back to an upstream provider's own key. llmproxy refuses request
-  fields it does not know, so run the live check through it after adding one.
+  Never fall back to an upstream provider's own key, or use `LLMPROXY_KEY` for a direct provider. Environment keys and
+  an installed local keyless model come first; config `apiKey` fallbacks count only when neither is present, and if there
+  is still no direct candidate and both proxy settings are present, `catalogPool` routes the catalog's supported defaults
+  through `llmproxy` as `llmproxy/<provider>/<model>` in the same price order.
+  In automatic `llmproxy` selection, HTTP 403 advances to the next default while HTTP 402 stops immediately and shows
+  its message. llmproxy refuses request fields it does not know, so run the live check through it after adding one.
 - OpenAI is called with `store: false`; reasoning is replayed to the model that wrote it, on every route.
 - `miniplayer providers` / `models --routed` report `key_set` as yes/no/keyless, never the key value.
-  `providers` also lists llmproxy if either proxy env var is nonempty, reporting `url_set` without the address value.
+  `providers` also lists llmproxy if either proxy setting is nonempty in the environment or `provider.llmproxy` config,
+  reporting `url_set` and `key_set` without any address or key value.
 
 ## Running Tests
 

@@ -105,14 +105,20 @@ The route alone decides the SDK (`anthropic`, `openai`, `google` or `openai-comp
 key env var, so miniplayer needs no provider table of its own.
 
 Without `-m` or a saved model, miniplayer tries lmprice's marked defaults (`miniplayer.default: true`) in order
-of combined input and output price, with unknown prices last. Keyed routes need their key environment variable.
+of combined input and output price, with unknown prices last. Environment keys and an installed keyless local server
+go first (a local server uses its marked default if installed, or its sole listed model if there is exactly one).
 Blocked models are skipped, and defaults known not to support tools are only used when no tools are sent.
-A keyless local server uses its marked default if installed, or its sole listed model if there is exactly one.
+Config `provider.<name>.apiKey` fallbacks count only when there is neither an environment key nor a local model.
+If there is still no direct candidate, and both `llmproxy` settings are present
+(`LLMPROXY_URL` and `LLMPROXY_KEY`, or `provider.llmproxy` in the config), miniplayer tries the catalog's supported
+defaults through `llmproxy` as `llmproxy/<provider>/<model>` in the same price order.
 If the catalog has no default marks or none can be used, specify `-m`; see `miniplayer models --routed`.
 
 Miniplayer prints each automatically attempted model to stderr. Before the first model step succeeds, automatic
-selection moves to the next provider, if any, on HTTP 429, connection refused, host or network unreachable, DNS
-failure, or connect timeout. On the last or only candidate, or after selecting a model, a 429 retries the same model.
+selection moves to the next candidate, if any, on HTTP 429, HTTP 403 from `llmproxy` (model refused for that key),
+connection refused, host or network unreachable, DNS failure, or connect timeout. If `llmproxy` returns HTTP 402
+(budget used up), miniplayer stops immediately and shows its message without trying other models.
+On the last or only candidate, or after selecting a model, a 429 retries the same model.
 Overload responses (HTTP 503 or 529) also retry the same model.
 Retries honor `Retry-After` within a one-minute retry window; the request timeout still applies. Header, body or
 total timeouts, connection resets, and socket hang-ups are not retried: the provider may already have billed the request.
@@ -129,8 +135,10 @@ total timeouts, connection resets, and socket hang-ups are not retried: the prov
 - **Ollama** is keyless; `OLLAMA_HOST` (server origin) replaces the default `http://localhost:11434/v1`.
 - **llmproxy**: `llmproxy/<provider>/<model>` (for example `llmproxy/anthropic/claude-haiku-5-5`) sends the
   model through an llmproxy server, which holds the provider keys and gives you one app key. Export
-  `LLMPROXY_URL` (the server origin) and `LLMPROXY_KEY`. Supported providers: `openai`, `anthropic`,
-  `ollama-cloud`, `deepseek`, `openrouter` and `gemini`. A provider's own key is never sent to the proxy.
+  `LLMPROXY_URL` (the server origin) and `LLMPROXY_KEY` (or set `provider.llmproxy.baseURL` and
+  `provider.llmproxy.apiKey` in the config). Supported providers: `openai`, `anthropic`,
+  `ollama-cloud`, `deepseek`, `openrouter` and `gemini`. A provider's own key is never sent to the proxy,
+  and `LLMPROXY_KEY` is never sent to a direct provider.
 - **Older catalogs** without routes do not work. miniplayer says so and how to refresh the cache.
 
 ## Interaction modes
@@ -380,11 +388,12 @@ miniplayer providers
 miniplayer providers --json
 ```
 
-If either `LLMPROXY_URL` or `LLMPROXY_KEY` is nonempty, `providers` also lists `llmproxy`.
+If either `LLMPROXY_URL` or `LLMPROXY_KEY` is nonempty (or `provider.llmproxy.baseURL` or `provider.llmproxy.apiKey`
+is set in the config), `providers` also lists `llmproxy`.
 Its `url_env` and `key_env` name the variables, and `url_set` and `key_set` report `yes` or `no`
-independently. Neither variable's value is shown. The proxy has no fixed SDK or base URL;
+independently. Neither the address nor the key value is ever shown. The proxy has no fixed SDK or base URL;
 those fields appear as `-` in text and `null` in JSON. The text table adds `url_env` and `url_set`
-columns only when the proxy is listed. These statuses describe the environment, not config fallbacks.
+columns only when the proxy is listed.
 
 Run one-shot prompt:
 

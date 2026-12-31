@@ -416,11 +416,16 @@ async function providersCommand(args, io, runtime) {
     if (arg === '--json') json = true;
     else throw new MiniplayerError(`Unknown option for providers: ${arg}`);
   }
-  const records = await runtime.loadCatalog();
+  const [records, config = {}] = await Promise.all([
+    runtime.loadCatalog(),
+    runtime.loadConfig(undefined, runtime.env),
+  ]);
   const providers = [...knownProviderRoutes(records).values()]
     .map((route) => ({ ...route, key_set: keyState(route.key_env, runtime.env) }));
-  const urlSet = runtime.env[PROXY_URL_ENV] ? 'yes' : 'no';
-  const keySet = keyState(PROXY_KEY_ENV, runtime.env);
+  const proxyConfig = config?.provider?.[PROXY_PROVIDER] ?? {};
+  const isSet = (value) => typeof value === 'string' && value.length > 0;
+  const urlSet = isSet(runtime.env[PROXY_URL_ENV]) || isSet(proxyConfig.baseURL) ? 'yes' : 'no';
+  const keySet = isSet(runtime.env[PROXY_KEY_ENV]) || isSet(proxyConfig.apiKey) ? 'yes' : 'no';
   const showProxy = urlSet === 'yes' || keySet === 'yes';
   if (showProxy) {
     providers.push({
