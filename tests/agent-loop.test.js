@@ -207,7 +207,7 @@ test('bash commands can see the session and the model, and external tools run in
   await turn('go');
   const [env, where] = results(session());
   assert.equal(env.content[0].text, `${agent.transcript.id} ollama/test`);
-  assert.equal(realpathSync(JSON.parse(where.content[0].text).stdout.trimEnd()), realpathSync(cwd));
+  assert.equal(realpathSync.native(JSON.parse(where.content[0].text).stdout.trimEnd()), realpathSync.native(cwd));
 });
 
 test('a mistake in the permissions stops the session before the first request', async (t) => {

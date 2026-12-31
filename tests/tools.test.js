@@ -293,7 +293,7 @@ test('bash: output, exit codes and environment', async (t) => {
     command: `echo out; echo err >&2; pwd${windows ? ' -W' : ''}`,
   })).split('\n');
   assert.deepEqual([stdout, stderr], ['out', 'err']);
-  assert.equal(realpathSync(workingDirectory), realpathSync(cwd));
+  assert.equal(realpathSync.native(workingDirectory), realpathSync.native(cwd));
   assert.equal(await text('bash', { command: 'true' }), '(no output)');
   assert.equal(await text('bash', { command: 'echo minimal' }, { env: { PATH: process.env.PATH } }), 'minimal');
   const failed = await run('bash', { command: 'echo no; exit 3' });

@@ -80,7 +80,7 @@ export function spawnTestChild(t, args, options = {}) {
 }
 
 export function tempDir(t) {
-  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'miniplayer-test-')));
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'miniplayer-test-')));
   defer(t, () => rmSync(dir, { recursive: true, force: true, maxRetries: 5 }));
   return dir;
 }

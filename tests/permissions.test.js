@@ -1,19 +1,20 @@
 import './isolate.js';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { homedir, tmpdir } from 'node:os';
+import { mkdirSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { pathToFileURL } from 'node:url';
 
 import { loadConfig } from '../src/config.js';
 import { createPolicy } from '../src/permissions.js';
+import { tempDir } from './helpers.js';
 import { isInside, resolveToolPath } from '../src/tools/paths.js';
 
 const NAMES = ['read', 'edit', 'write', 'bash', 'custom'];
 
 function setup(t) {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), 'miniplayer-perm-')));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const root = tempDir(t);
   const cwd = join(root, 'work');
   for (const dir of ['work', 'extra', 'other']) mkdirSync(join(root, dir));
   const policy = (permissions, options) => createPolicy({ permissions, cwd, ...options });
@@ -75,16 +76,17 @@ test('below full, miniplayer\'s own config and sessions cannot be changed', asyn
   const options = { protectedPaths: [join(cwd, 'config.json'), join(cwd, 'sessions')] };
   const p = await policy({ level: 'workspace' }, options);
   for (const path of ['config.json', 'sessions/a/b.jsonl']) {
-    assert.throws(() => p.check('edit', join(cwd, path)), /miniplayer's own config or sessions/);
-    p.check('read', join(cwd, path));
+    const target = await resolveToolPath(path, cwd);
+    assert.throws(() => p.check('edit', target), /miniplayer's own config or sessions/);
+    p.check('read', target);
   }
-  (await policy({}, options)).check('edit', join(cwd, 'config.json'));
+  (await policy({}, options)).check('edit', await resolveToolPath('config.json', cwd));
 });
 
 test('path spellings', async (t) => {
   const { cwd } = setup(t);
-  assert.equal(await resolveToolPath('~', cwd), realpathSync(homedir()));
-  assert.equal(await resolveToolPath(new URL(`file://${cwd}/a%20b`).href, cwd), join(cwd, 'a b'));
+  assert.equal(await resolveToolPath('~', cwd), realpathSync.native(homedir()));
+  assert.equal(await resolveToolPath(pathToFileURL(join(cwd, 'a b')).href, cwd), join(cwd, 'a b'));
   assert.equal(isInside('/a/b', '/a/b/..c'), true);
   assert.equal(isInside('/a/b', '/a/bc'), false);
   assert.equal(isInside('/a/b', '/a'), false);
@@ -102,7 +104,8 @@ test('a permissions mistake in the config is an error, never a silent default', 
   await assert.rejects(load({ tools: [{ name: 'bash', command: 'x' }] }), /"bash" is a built-in tool/);
 });
 
-test('a new path may be many directories deep', async () => {
-  const deep = join(tmpdir(), 'missing', ...Array(60).fill('d'), 'f');
-  assert.equal(await resolveToolPath(deep, tmpdir()), join(realpathSync(tmpdir()), 'missing', ...Array(60).fill('d'), 'f'));
+test('a new path may be many directories deep', async (t) => {
+  const root = tempDir(t);
+  const parts = ['missing', ...Array(60).fill('d'), 'f'];
+  assert.equal(await resolveToolPath(join(...parts), root), join(root, ...parts));
 });
