@@ -33,6 +33,11 @@ if (op === 'echo') {
   process.exit(0);
 }
 
+if (op === 'cwd') {
+  process.stdout.write(`${process.cwd()}\n`);
+  process.exit(0);
+}
+
 if (op === 'fail') {
   process.stderr.write(`error: ${opArgs.join(' ') || 'simulated tool failure'}\n`);
   process.exit(1);

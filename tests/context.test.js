@@ -61,7 +61,7 @@ test('context files come from the config directory, then from the outside in, on
   assert.equal(files.at(-1).content, `${'x'.repeat(MAX_CONTEXT_FILE_BYTES)}\n[AGENTS.md truncated at 32 KiB]`);
 });
 
-test('a file reached twice is used once, and an unreadable one is a warning', { skip: process.platform === 'win32' || process.getuid?.() === 0 }, async (t) => {
+test('a file reached twice is used once, and an unreadable one is a warning', { skip: process.platform === 'win32' ? 'This check needs POSIX chmod and file symlinks' : process.getuid?.() === 0 && 'Root can read chmod 000 files' }, async (t) => {
   const { root, cwd, env, put } = project(t);
   put('AGENTS.md', 'same');
   symlinkSync(join(root, 'AGENTS.md'), join(cwd, 'CLAUDE.md'));
@@ -159,24 +159,32 @@ test('notes of the same second get their own files, and the index keeps its line
   assert.match(readFileSync(join(cwd, 'durable-memory', 'index.md'), 'utf8'), /^# Index\n- old\n- \[2026-01-31-102030-session-notes\.md\]\(.*\): Session notes from 2026-01-31 10:20:30 UTC\n- .*-1\.md/);
 });
 
-test('a project cannot link its context files or notes to places outside the permitted directories', { skip: process.platform === 'win32' }, async (t) => {
+test('a project cannot link its context files outside the permitted directories', {
+  skip: process.platform === 'win32' && 'Creating file symlinks on Windows requires Developer Mode or elevated privileges',
+}, async (t) => {
   const outside = tempDir(t);
   writeFileSync(join(outside, 'secret'), 'SECRET');
   const cwd = tempDir(t);
   const env = { MINIPLAYER_CONFIG: join(tempDir(t), 'config.json') };
   symlinkSync(join(outside, 'secret'), join(cwd, 'AGENTS.md'));
-  const { reachable, check } = await createPolicy({ level: 'workspace', cwd });
+  const { reachable } = await createPolicy({ level: 'workspace', cwd });
   const warnings = [];
   assert.deepEqual(await loadContextFiles({ cwd, env, mayRead: reachable, warn: (message) => warnings.push(message) }), []);
   assert.match(warnings.join(), /outside the permitted directories/);
   const { reachable: full } = await createPolicy({ level: 'full', cwd });
   assert.equal((await loadContextFiles({ cwd, env, mayRead: full }))[0].content, 'SECRET');
-  symlinkSync(outside, join(cwd, 'durable-memory'));
-  await assert.rejects(writeSessionNotes(cwd, 'notes', { check: (path) => check('write', path) }), /Permission denied/);
-  assert.deepEqual(readdirSync(outside), ['secret']);
   // A link beside its target, such as CLAUDE.md -> AGENTS.md, is fine at every level.
   const linked = tempDir(t);
   writeFileSync(join(linked, 'NOTES.md'), 'rules');
   symlinkSync('NOTES.md', join(linked, 'AGENTS.md'));
   assert.equal((await loadContextFiles({ cwd: linked, env, mayRead: () => false }))[0].content, 'rules');
+});
+
+test('a project cannot link its notes directory outside the permitted directories', async (t) => {
+  const outside = tempDir(t);
+  const cwd = tempDir(t);
+  const { check } = await createPolicy({ level: 'workspace', cwd });
+  symlinkSync(outside, join(cwd, 'durable-memory'), process.platform === 'win32' ? 'junction' : 'dir');
+  await assert.rejects(writeSessionNotes(cwd, 'notes', { check: path => check('write', path) }), /Permission denied/);
+  assert.deepEqual(readdirSync(outside), []);
 });

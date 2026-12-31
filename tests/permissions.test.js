@@ -46,15 +46,25 @@ test('below full, paths must be inside the session directory or a configured roo
   (await policy()).check('write', '/anywhere');
 });
 
-test('symlinks cannot lead outside, not even to a file that does not exist yet', { skip: process.platform === 'win32' }, async (t) => {
+test('linked directories cannot lead outside, even to a new path', async (t) => {
   const { root, cwd, policy } = setup(t);
-  symlinkSync(join(root, 'other'), join(cwd, 'dir'));
+  symlinkSync(join(root, 'other'), join(cwd, 'dir'), process.platform === 'win32' ? 'junction' : 'dir');
+  const p = await policy({ level: 'workspace' });
+  for (const path of ['dir/x', 'dir/deep/new']) {
+    await assert.rejects(async () => p.check('write', await resolveToolPath(path, cwd)), /outside/, path);
+  }
+});
+
+test('dangling file symlinks cannot lead outside and symlink loops fail', {
+  skip: process.platform === 'win32' && 'Creating file symlinks on Windows requires Developer Mode or elevated privileges',
+}, async (t) => {
+  const { root, cwd, policy } = setup(t);
   symlinkSync(join(root, 'other', 'new'), join(cwd, 'dangling'));
   symlinkSync('loop', join(cwd, 'loop'));
   symlinkSync(join(cwd, 'inner'), join(cwd, 'fine'));
   const p = await policy({ level: 'workspace' });
   assert.equal(await resolveToolPath('dangling', cwd), join(root, 'other', 'new'));
-  for (const path of ['dir/x', 'dir/deep/new', 'dangling']) await assert.rejects(async () => p.check('write', await resolveToolPath(path, cwd)), /outside/, path);
+  await assert.rejects(async () => p.check('write', await resolveToolPath('dangling', cwd)), /outside/);
   await assert.rejects(resolveToolPath('loop', cwd), /ELOOP/);
   p.check('write', await resolveToolPath('fine', cwd));
 });

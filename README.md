@@ -220,7 +220,7 @@ JPEG photos of up to 52 megapixels are resized. HEIC and AVIF cannot be attached
 
 A failed or refused call is an error result for the model, and the turn goes on. A turn ends after 100 model steps
 (`maxSteps`). `--no-tools` turns all tools off. A model whose catalog entry says it cannot call tools runs without
-them, with a warning. On Windows, `bash` needs Git Bash.
+them, with a warning. On Windows, install Git for Windows in a Program Files directory to use the `bash` tool. Chat and ACP can use the other built-in tools without Git Bash.
 
 ### Permissions
 
@@ -434,9 +434,9 @@ The script verifies:
 
 ## Platforms
 
-CI runs the hermetic suite on **Node 20 and 22** independently on `ubuntu-latest` (x64), `ubuntu-24.04-arm`, `macos-latest` (arm64), `macos-15-intel` and `windows-latest`. A final gate lists and requires all ten legs; no OS is continue-on-error. Tests are enumerated by a Node launcher rather than shell globs, and tool arguments are always passed without shell expansion.
+CI runs the hermetic suite on **Node 20 and 22** independently on `ubuntu-latest` (x64), `ubuntu-24.04-arm`, `macos-latest` (arm64), `macos-15-intel` and `windows-latest`. A final gate lists and requires all ten legs; no OS is continue-on-error. Tests are enumerated by a Node launcher rather than shell globs. Each test has a timeout and a suite watchdog catches hangs that block the runner. Use `npm test -- tests/acp-integration.test.js` to run one file. Tool arguments are passed without shell expansion.
 
-POSIX permission-bit assertions and the Python `pty` Ctrl-C integration fixture require their native Unix facilities; those individual checks are explicitly reported as skipped on Windows (the rest of each suite still runs). Windows file privacy relies on the user profile's ACLs rather than Unix chmod bits. The manual Ollama shell script requires Bash; CI syntax-checks it using Git for Windows Bash on Windows. JavaScript tool files are launched with the active Node runtime, while native executables are launched directly.
+POSIX permission bits, catchable SIGTERM, file symlinks that require Windows Developer Mode or elevated privileges, and the Python `pty` fixture have platform-specific checks. CI uses directory junctions for directory-link tests on Windows. Windows file privacy relies on the user profile's ACLs rather than Unix chmod bits. The manual Ollama shell script requires Bash; CI syntax-checks it using Git for Windows Bash on Windows. JavaScript tool files are launched with the active Node runtime, while native executables are launched directly.
 
 ## Cutting a release
 

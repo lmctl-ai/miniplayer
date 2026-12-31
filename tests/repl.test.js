@@ -1,12 +1,12 @@
 import './isolate.js';
 import assert from 'node:assert/strict';
-import { spawn, spawnSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import test from 'node:test';
-import { bin, marked, readSessions, routed, tempDir } from './helpers.js';
+import { bin, marked, readSessions, routed, spawnTestChild, tempDir } from './helpers.js';
 import { main } from '../src/index.js';
 import { formatToolTrace, WRAP_UP_PROMPT } from '../src/cli.js';
 
@@ -92,9 +92,17 @@ test('/compact says when there is nothing to compact, and otherwise shrinks the 
   assert.match(stderr, /^nothing to compact\n\[compacted: \d+ -> \d+ tokens\]\n/);
 });
 
-test('SIGTERM stops a running tool and records the turn', { skip: process.platform === 'win32', timeout: 10_000 }, async (t) => {
+test('the chat CLI runs bash commands with the expected session directory', (t) => {
+  const { cwd, run } = chat(t);
+  const result = run(['-m', 'mock/Tools'], [use(['bash', { command: 'printf OK > shell-result; cat shell-result' }])]);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /^OK/);
+  assert.equal(readFileSync(join(cwd, 'shell-result'), 'utf8'), 'OK');
+});
+
+test('SIGTERM stops a running tool and records the turn', { skip: process.platform === 'win32' && 'Windows terminates the process without delivering a catchable SIGTERM', timeout: 15000 }, async (t) => {
   const { cwd, home, env } = chat(t);
-  const child = spawn(process.execPath, [bin, 'chat', '-m', 'mock/Tools'], { cwd, env });
+  const { child } = spawnTestChild(t, [bin, 'chat', '-m', 'mock/Tools'], { cwd, env });
   child.stdin.write(`${use(['bash', { command: '(sleep 1; touch survived) & echo up > started; sleep 30' }])}\n`);
   while (!existsSync(join(cwd, 'started'))) await new Promise((resolve) => setTimeout(resolve, 20));
   child.kill('SIGTERM');

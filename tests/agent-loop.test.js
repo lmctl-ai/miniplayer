@@ -1,12 +1,13 @@
 import './isolate.js';
 import assert from 'node:assert/strict';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 
 import { Agent } from '../src/agent-loop.js';
 import { Transcript, sessionsDirectory } from '../src/transcript.js';
-import { marked, readSessions, routed, tempDir, toolCall } from './helpers.js';
+import { faketool, marked, readSessions, routed, tempDir, toolCall } from './helpers.js';
 
 /** An agent on ollama/test whose model answers with `replies`, one per step (a value, or a function of the request). */
 function setup(t, replies, { config = {}, records = [routed('ollama/test')], env = {}, ...options } = {}) {
@@ -102,10 +103,16 @@ test('call ids repeated by the provider are made unique', async (t) => {
   assert.deepEqual(requests[2].messages.filter((message) => message.role === 'tool').map((message) => message.content[0].toolCallId), ['c0', 'c0_2']);
 });
 
-test('cancelling stops the tool, answers every pending call, and the session goes on', { skip: process.platform === 'win32', timeout: 10_000 }, async (t) => {
+test('cancelling stops the tool, answers every pending call, and the session goes on', { timeout: 15000 }, async (t) => {
   const controller = new AbortController();
-  const { agent, turn, session, resume, requests } = setup(t, [calls(['bash', { command: 'echo hi; sleep 30' }], ['bash', { command: 'true' }]), 'later']);
-  await assert.rejects(agent.turn('go', { signal: controller.signal, onEvent: (event) => { if (event.type === 'tool_call') setTimeout(() => controller.abort(), 200); } }));
+  t.after(() => controller.abort());
+  const { agent, turn, cwd, session, resume, requests } = setup(t, [
+    calls(['bash', { command: 'echo hi; touch started; sleep 30' }], ['bash', { command: 'true' }]), 'later',
+  ]);
+  const stopped = assert.rejects(agent.turn('go', { signal: controller.signal }));
+  while (!existsSync(join(cwd, 'started'))) await delay(20, undefined, { signal: t.signal });
+  controller.abort();
+  await stopped;
   assert.deepEqual(results(session()).map((result) => result.content[0].text), ['hi\n\nCommand aborted', 'Operation aborted']);
   assert.equal(await resume().turn('again'), 'later');
   assert.equal(requests[1].messages.at(-1).content, 'again');
@@ -193,14 +200,14 @@ test('changes to the prompt and the tools are recorded as patches', async (t) =>
   assert.equal(requests[2].system, 'T');
 });
 
-test('bash commands can see the session and the model, and external tools run in the session directory', { skip: process.platform === 'win32' }, async (t) => {
+test('bash commands can see the session and the model, and external tools run in the session directory', async (t) => {
   const { cwd, agent, turn, session } = setup(t, [
-    calls(['bash', { command: 'echo $MINIPLAYER_SESSION_ID $MINIPLAYER_MODEL' }], ['where', { args: ['-c', 'pwd'] }]), 'ok',
-  ], { config: { tools: [{ name: 'where', command: 'sh' }] } });
+    calls(['bash', { command: 'echo $MINIPLAYER_SESSION_ID $MINIPLAYER_MODEL' }], ['where', { args: ['cwd'] }]), 'ok',
+  ], { config: { tools: [{ name: 'where', command: faketool }] } });
   await turn('go');
   const [env, where] = results(session());
   assert.equal(env.content[0].text, `${agent.transcript.id} ollama/test`);
-  assert.equal(JSON.parse(where.content[0].text).stdout, `${cwd}\n`);
+  assert.equal(realpathSync(JSON.parse(where.content[0].text).stdout.trimEnd()), realpathSync(cwd));
 });
 
 test('a mistake in the permissions stops the session before the first request', async (t) => {
@@ -260,7 +267,7 @@ test('compactNow keeps the last turn, and says when there is nothing to do', asy
   assert.match(requests.at(-1).messages[0].content, /the summary.*two$/s);
 });
 
-test('a session file is private and holds no request settings', { skip: process.platform === 'win32' }, async (t) => {
+test('a session file holds no request settings', async (t) => {
   const { cwd, turn, session } = setup(t, ['a']);
   writeFileSync(join(cwd, 'x'), '');
   await turn('one');

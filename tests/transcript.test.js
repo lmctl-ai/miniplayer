@@ -65,11 +65,11 @@ test('open refuses unknown, foreign, old and invalid sessions', (t) => {
   assert.equal(listSessions({ directory, cwd: join(home, 'a', 'b') }).length, 1);
 });
 
-test('the same directory reached through a symlink is the same directory', { skip: process.platform === 'win32' }, (t) => {
+test('the same directory reached through a link is the same directory', (t) => {
   const { home, create, open } = setup(t);
   const session = create();
   session.appendMessage(user('hi'));
-  symlinkSync(home, join(home, 'link'));
+  symlinkSync(home, join(home, 'link'), process.platform === 'win32' ? 'junction' : 'dir');
   assert.equal(open(session.id, join(home, 'link')).id, session.id);
 });
 
@@ -198,7 +198,7 @@ test('a takeover waits for a live takeover and survives one that crashed', { tim
 });
 
 // Runs the macOS code wherever ps knows `lstart`; on Linux that is procps, not the BSD ps of a Mac.
-test('on macOS a live owner is recognised across time zones, and by locks written before that', { skip: !['linux', 'darwin'].includes(process.platform) }, async (t) => {
+test('on macOS a live owner is recognised across time zones, and by locks written before that', { skip: !['linux', 'darwin'].includes(process.platform) && 'Process-start identities are supported on Linux and macOS' }, async (t) => {
   const { create } = setup(t);
   const session = create();
   session.appendMessage(user('hi'));

@@ -37,7 +37,7 @@ function runPty(t, mode, config, port = '', command = { node: process.execPath, 
   return { child, result };
 }
 
-test('real TTY Ctrl-C exits 0 when idle and cancels turn when running', { timeout: 120000 }, async t => {
+test('real TTY Ctrl-C exits 0 when idle and cancels turn when running', { timeout: 120000, skip: process.platform === 'win32' && 'The Python pty helper needs POSIX terminal APIs' }, async t => {
   if (!await checkPythonPty()) {
     t.skip('python3 pty helper is unavailable; skipping TTY Ctrl-C test');
     return;
@@ -77,7 +77,7 @@ test('real TTY Ctrl-C exits 0 when idle and cancels turn when running', { timeou
 
 // Deterministic reproducer: this child prints a prompt before its raw-mode
 // control-character handler is ready. Sending Ctrl-C on that prompt would kill it.
-test('PTY fixture waits for input acknowledgement, not just an initial prompt', { timeout: 60000 }, async t => {
+test('PTY fixture waits for input acknowledgement, not just an initial prompt', { timeout: 60000, skip: process.platform === 'win32' && 'The Python pty helper needs POSIX terminal APIs' }, async t => {
   if (!await checkPythonPty()) {
     t.skip('python3 pty helper is unavailable');
     return;

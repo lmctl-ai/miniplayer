@@ -295,6 +295,7 @@ test('bash: output, exit codes and environment', async (t) => {
   assert.deepEqual([stdout, stderr], ['out', 'err']);
   assert.equal(realpathSync(workingDirectory), realpathSync(cwd));
   assert.equal(await text('bash', { command: 'true' }), '(no output)');
+  assert.equal(await text('bash', { command: 'echo minimal' }, { env: { PATH: process.env.PATH } }), 'minimal');
   const failed = await run('bash', { command: 'echo no; exit 3' });
   assert.deepEqual([failed.isError, failed.content[0].text], [true, 'no\n\nCommand exited with code 3']);
   if (!windows) assert.match(await text('bash', { command: 'kill -9 $$' }), /Command exited with code 137/);

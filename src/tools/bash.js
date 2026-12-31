@@ -13,7 +13,10 @@ const IDLE_AFTER_EXIT_MS = 100;
 
 function findShell(env) {
   if (process.platform !== 'win32') return ['/bin/bash', '/usr/bin/bash', '/usr/local/bin/bash'].find(existsSync) ?? 'sh';
-  const shell = [env.ProgramFiles, env['ProgramFiles(x86)']].filter(Boolean).map((dir) => join(dir, 'Git', 'bin', 'bash.exe')).find(existsSync);
+  // A tool may have a reduced environment, but Git Bash is installed on the host.
+  const shell = ['ProgramW6432', 'ProgramFiles', 'ProgramFiles(x86)']
+    .map(key => env[key] ?? process.env[key]).filter(Boolean)
+    .map(dir => join(dir, 'Git', 'bin', 'bash.exe')).find(existsSync);
   if (!shell) throw new Error('The bash tool needs Git Bash on Windows, and it was not found. Install Git for Windows, or use the other tools.');
   return shell;
 }
