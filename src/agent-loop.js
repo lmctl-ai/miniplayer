@@ -83,10 +83,10 @@ export class Agent {
       let result;
       try {
         result = step === 0 && automatic
-          ? await generateFromPool(candidates, candidate => {
+          ? await generateFromPool(candidates, (candidate, { hasNext }) => {
             record = candidate.record;
             this.runtime.info?.(`model: ${this.redact(candidate.selector)}`);
-            return this.request(record, text, signal, { failoverOnRateLimit: true });
+            return this.request(record, text, signal, { failoverOnRateLimit: hasNext });
           }, { signal, debug: message => this.runtime.debug?.(this.redact(message)) })
           : await this.request(record, text, signal);
         signal?.throwIfAborted();

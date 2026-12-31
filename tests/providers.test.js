@@ -113,9 +113,11 @@ test('persistent overload stops within one minute and never shortens Retry-After
   assert.equal(requests.length, 3);
 });
 
-test('automatic selection immediately fails over on HTTP 429, but retries overload on the next model', async t => {
+test('automatic selection fails over on HTTP 429, then retries 429 and overload on the last model', async t => {
   const clock = fakeClock();
-  const { requests, config } = await retryServer(t, n => [{ status: 429, after: '3.7' }, { status: 503, after: '2' }, {}][n - 1]);
+  const { requests, config } = await retryServer(t, n => [
+    { status: 429, after: '3.7' }, { status: 429, after: '1' }, { status: 503, after: '2' }, {},
+  ][n - 1]);
   const fallback = marked(routed('deepseek/fixture-fallback', { pricing: { input_per_1m_tokens: 2, output_per_1m_tokens: 2 } }));
   const io = memoryIo();
   assert.equal(await main(['run', 'hello'], io, {
@@ -123,9 +125,41 @@ test('automatic selection immediately fails over on HTTP 429, but retries overlo
     generate: options => generateStep({ ...options, retryClock: clock }),
   }), 0);
   assert.equal(io.output().stdout, 'ok');
-  assert.deepEqual(requests, ['fixture/primary', 'fixture-fallback', 'fixture-fallback']);
-  assert.deepEqual(clock.waits, [2000]);
+  assert.deepEqual(requests, ['fixture/primary', 'fixture-fallback', 'fixture-fallback', 'fixture-fallback']);
+  assert.deepEqual(clock.waits, [1000, 2000]);
 });
+
+test('automatic selection retries its sole model and preserves a persistent HTTP 429', async t => {
+  const clock = fakeClock();
+  const { requests, config } = await retryServer(t, () => ({ status: 429, after: '40' }));
+  const io = memoryIo();
+  assert.equal(await main(['run', 'hello'], io, {
+    env: retryEnv, loadConfig: async () => config, loadCatalog: async () => [retryRecord],
+    generate: options => generateStep({ ...options, retryClock: clock }),
+  }), 1);
+  assert.deepEqual(requests, ['fixture/primary', 'fixture/primary']);
+  assert.deepEqual(clock.waits, [40000]);
+  assert.match(io.output().stderr, /provider busy/);
+  assert.doesNotMatch(io.output().stderr, /Provider pool exhausted/);
+});
+
+for (const command of ['run', 'classify']) {
+  test(`${command} reports a request timeout during a rate-limit wait`, async () => {
+    const io = memoryIo('hello');
+    let attempts = 0;
+    assert.equal(await main([command], io, {
+      env: retryEnv, loadConfig: async () => ({ requestTimeoutMs: 50 }), loadCatalog: async () => [retryRecord],
+      generate: options => generateStep({ ...options, generateText: async () => {
+        attempts++;
+        throw Object.assign(new Error('provider busy'), { statusCode: 429 });
+      } }),
+    }), 1);
+    assert.equal(attempts, 1);
+    assert.equal(io.output().stdout, '');
+    assert.match(io.output().stderr, /Request timed out while waiting for the rate limit\./);
+    assert.doesNotMatch(io.output().stderr, /The operation was aborted/);
+  });
+}
 
 for (const failure of ['reset', 'timeout']) {
   test(`does not retry a ${failure} after the server receives the request`, async t => {

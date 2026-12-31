@@ -213,7 +213,7 @@ function retryAfterMs(value, now) {
   return Number.isFinite(date) ? Math.max(0, date - now) : undefined;
 }
 
-async function requestWithBackoff(request, { signal, failoverOnRateLimit, retryClock }) {
+async function requestWithBackoff(request, { signal, deadlineSignal, failoverOnRateLimit, retryClock }) {
   const { now, wait } = retryClock;
   let until;
   let backoff = 1000;
@@ -227,7 +227,16 @@ async function requestWithBackoff(request, { signal, failoverOnRateLimit, retryC
       until ??= at + RETRY_WINDOW_MS;
       const delay = Math.max(250, retryAfterMs(error.responseHeaders?.['retry-after'], at) ?? backoff);
       if (at + delay > until) throw error;
-      await wait(delay, undefined, { signal });
+      try {
+        await wait(delay, undefined, { signal });
+      } catch (waitError) {
+        if (deadlineSignal?.aborted && signal.reason === deadlineSignal.reason) {
+          throw new MiniplayerError(status === 429
+            ? 'Request timed out while waiting for the rate limit.'
+            : 'Request timed out while waiting for the provider to recover from overload.');
+        }
+        throw waitError;
+      }
       if (now() > until) throw error;
       backoff = Math.min(backoff * 2, 10_000);
     }
@@ -244,7 +253,8 @@ export async function generateStep({
 }) {
   if (isMockRecord(record)) return generateMock({ record, prompt, messages, system, signal });
   const deadline = timeoutMs ?? resolveRequestTimeoutMs(config, env);
-  const signals = [signal, deadline > 0 ? AbortSignal.timeout(deadline) : undefined].filter(Boolean);
+  const deadlineSignal = deadline > 0 ? AbortSignal.timeout(deadline) : undefined;
+  const signals = [signal, deadlineSignal].filter(Boolean);
   const controller = new AbortController();
   const listeners = signals.map(source => {
     const abort = () => controller.abort(source.reason);
@@ -268,7 +278,7 @@ export async function generateStep({
       abortSignal: controller.signal,
     };
     const result = await requestWithBackoff(() => callGenerateText(options), {
-      signal: controller.signal, failoverOnRateLimit, retryClock,
+      signal: controller.signal, deadlineSignal, failoverOnRateLimit, retryClock,
     });
     // Explicit cancellation is never a successful result, even if a backend ignored it.
     signal?.throwIfAborted();

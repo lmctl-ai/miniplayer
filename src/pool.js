@@ -7,11 +7,11 @@ const PRE_CONNECT_CODES = new Set([
   'ENOTFOUND', 'EAI_AGAIN', 'EAI_FAIL', 'EAI_NODATA', 'EAI_NONAME', 'UND_ERR_CONNECT_TIMEOUT',
 ]);
 
-export function isFailoverError(error) {
+export function isFailoverError(error, { hasNext = true } = {}) {
   function eligible(current, ancestors) {
     if (!current || ancestors.has(current)) return false;
     const status = current.statusCode ?? current.status ?? current.response?.status;
-    if (Number.isInteger(status) && status >= 100) return status === 429;
+    if (Number.isInteger(status) && status >= 100) return status === 429 && hasNext;
     if (current.name === 'AbortError' || current.name === 'TimeoutError') return false;
     const seen = new Set(ancestors).add(current);
     // Node may try multiple addresses. Every failure must be safe to retry.
@@ -27,14 +27,15 @@ export function isFailoverError(error) {
 
 /** Only HTTP 429 and failures known to precede sending advance to another provider. */
 export async function generateFromPool(candidates, generate, { signal, debug } = {}) {
-  for (const candidate of candidates) {
+  for (const [index, candidate] of candidates.entries()) {
+    const hasNext = index + 1 < candidates.length;
     signal?.throwIfAborted();
     debug?.(`trying pool model "${candidate.selector}"`);
     try {
-      return await generate(candidate);
+      return await generate(candidate, { hasNext });
     } catch (error) {
       signal?.throwIfAborted();
-      if (!isFailoverError(error)) throw error;
+      if (!isFailoverError(error, { hasNext })) throw error;
       debug?.(`pool model "${candidate.selector}" hit a failover error`);
     }
   }

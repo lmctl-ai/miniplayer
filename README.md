@@ -111,8 +111,9 @@ A keyless local server uses its marked default if installed, or its sole listed 
 If the catalog has no default marks or none can be used, specify `-m`; see `miniplayer models --routed`.
 
 Miniplayer prints each automatically attempted model to stderr. Before the first model step succeeds, automatic
-selection moves to the next provider on HTTP 429, connection refused, host or network unreachable, DNS failure,
-or connect timeout. Otherwise a 429 retries the same model, as do overload responses (HTTP 503 or 529).
+selection moves to the next provider, if any, on HTTP 429, connection refused, host or network unreachable, DNS
+failure, or connect timeout. On the last or only candidate, or after selecting a model, a 429 retries the same model.
+Overload responses (HTTP 503 or 529) also retry the same model.
 Retries honor `Retry-After` within a one-minute retry window; the request timeout still applies. Header, body or
 total timeouts, connection resets, and socket hang-ups are not retried: the provider may already have billed the request.
 
