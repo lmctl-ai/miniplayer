@@ -1,12 +1,13 @@
 import './isolate.js';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 
 import { ALL_TARGETS, buildTargets, findBun, resolveBuildMetadata } from '../scripts/build-bun.mjs';
+import { readSessions } from './helpers.js';
 
 test('ALL_TARGETS defines all 5 cross-compilation targets with correct names', () => {
   const ids = ALL_TARGETS.map(t => t.id);
@@ -90,6 +91,19 @@ test('buildTargets builds linux-x64 standalone binary and creates SHA256SUMS', {
       encoding: 'utf8',
     }).trim();
     assert.equal(runRes, 'smoke test');
+
+    // Run a real resize with no installed package files next to the standalone executable.
+    copyFileSync(new URL('./fixtures/images/wide.png', import.meta.url), join(outdir, 'wide.png'));
+    execFileSync(binPath, ['chat', '-m', 'mock/Tools', '--no-context-files', '--no-wrapup'], {
+      cwd: outdir,
+      env: { PATH: '/usr/bin:/bin', HOME: outdir, MINIPLAYER_HOME: outdir },
+      input: `${JSON.stringify([{ name: 'read', input: { path: 'wide.png' } }])}\n`,
+      stdio: 'pipe',
+    });
+    const [{ messages }] = readSessions(outdir);
+    const [note, image] = messages.find((m) => m.role === 'toolResult').content;
+    assert.match(note.text, /Resized from 2000x16 to 1600x13 pixels/);
+    assert.equal(image.mimeType, 'image/png');
   } finally {
     rmSync(outdir, { recursive: true, force: true });
   }

@@ -17,6 +17,7 @@
     "@ai-sdk/google": "^2.0.0",
     "@ai-sdk/openai": "^2.0.0",
     "@ai-sdk/openai-compatible": "^1.0.0",
+    "@cf-wasm/photon": "^0.4.2",
     "ai": "^5.0.0"
   },
   "license": "MIT",
@@ -33,6 +34,7 @@
     "src",
     "README.md",
     "THIRD_PARTY_NOTICES.md",
+    "THIRD_PARTY_NOTICES-APACHE-2.0.txt",
     "LICENSE"
   ],
   "publishConfig": {

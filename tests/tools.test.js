@@ -7,6 +7,7 @@ import test from 'node:test';
 
 import { createTools, toolArguments } from '../src/tools/index.js';
 import { resolveToolPath } from '../src/tools/paths.js';
+import { imageSize } from '../src/tools/read.js';
 
 const windows = process.platform === 'win32';
 const tools = Object.fromEntries(createTools().map((tool) => [tool.name, tool]));
@@ -68,7 +69,46 @@ test('read: images are attached by content, not by name', async (t) => {
   assert.equal((await run('read', { path: 'not.png' })).content[0].text, 'just text');
 });
 
-test('read: an image larger than a provider takes is not attached, in every format', async (t) => {
+test('read: large PNG, JPEG, WebP and GIF files get a 1600px PNG preview', async (t) => {
+  const { run, file } = setup(t);
+  for (const ext of ['png', 'jpg', 'webp', 'gif']) {
+    const name = `wide.${ext}`;
+    file(name, readFileSync(new URL(`./fixtures/images/${name}`, import.meta.url)));
+    const { content: [note, image] } = await run('read', { path: name });
+    assert.match(note.text, /Resized from 2000x16 to 1600x13 pixels.*crop the original/, ext);
+    assert.equal(image.mimeType, 'image/png', ext);
+    assert.deepEqual(imageSize(Buffer.from(image.data, 'base64'), image.mimeType), [1600, 13], ext);
+    if (ext === 'png') {
+      file('at-limit.png', Buffer.from(image.data, 'base64'));
+      assert.deepEqual((await run('read', { path: 'at-limit.png' })).content, [
+        { type: 'text', text: 'Read image file at-limit.png [image/png]' }, image,
+      ]);
+    }
+  }
+});
+
+test('read: portrait and small BMP files convert without upscaling', async (t) => {
+  const { run, file } = setup(t);
+  for (const [height, expected] of [[2000, 1600], [32, 32]]) {
+    // 24-bit BMP: two pixels per row and two bytes of row padding.
+    const bmp = Buffer.alloc(54 + 8 * height);
+    bmp.write('BM');
+    bmp.writeUInt32LE(bmp.length, 2);
+    bmp.writeUInt32LE(54, 10);
+    bmp.writeUInt32LE(40, 14);
+    bmp.writeInt32LE(2, 18);
+    bmp.writeInt32LE(height, 22);
+    bmp.writeUInt16LE(1, 26);
+    bmp.writeUInt16LE(24, 28);
+    file('portrait.bmp', bmp);
+    const { content: [note, image] } = await run('read', { path: 'portrait.bmp' });
+    assert.match(note.text, height > 1600 ? /Resized from 2x2000 to 2x1600/ : /Converted 2x32 BMP to PNG/);
+    assert.equal(image.mimeType, 'image/png');
+    assert.deepEqual(imageSize(Buffer.from(image.data, 'base64'), image.mimeType), [2, expected]);
+  }
+});
+
+test('read: failed resize falls back to the previous dimension and byte limits', async (t) => {
   const { run, file } = setup(t);
   const u16 = (...values) => Buffer.concat(values.map((value) => { const b = Buffer.alloc(2); b.writeUInt16BE(value); return b; }));
   const png = (width, height) => Buffer.concat([Buffer.from('\x89PNG\r\n\x1a\n\0\0\0\rIHDR', 'latin1'), u16(0, width, 0, height), Buffer.alloc(9)]);
@@ -81,8 +121,13 @@ test('read: an image larger than a provider takes is not attached, in every form
     assert.equal(content.length, 1, name);
     assert.ok(content[0].text.includes(`[Image omitted: ${size} pixels is too large`), content[0].text);
   }
-  file('ok.png', png(2560, 1520));
-  assert.equal((await run('read', { path: 'ok.png' })).content[1].type, 'image');
+  const original = png(2560, 1520);
+  file('ok.png', original);
+  assert.deepEqual((await run('read', { path: 'ok.png' })).content[1], {
+    type: 'image', mimeType: 'image/png', data: original.toString('base64'),
+  });
+  file('too-many-bytes.png', Buffer.concat([original, Buffer.alloc(4 * 1024 * 1024)]));
+  assert.match((await run('read', { path: 'too-many-bytes.png' })).content[0].text, /larger than the 4\.5MB/);
 });
 
 test('write creates directories and replaces content', async (t) => {

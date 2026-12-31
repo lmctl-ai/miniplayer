@@ -3,6 +3,10 @@ import { open, readFile } from 'node:fs/promises';
 import { MAX_BYTES, MAX_LINES, formatSize, headLines } from './truncate.js';
 
 const MAX_IMAGE_BASE64 = 4.5 * 1024 * 1024;
+const INLINE_IMAGE_SIDE = 1600;
+// Bound the work of decoding untrusted images, including highly compressed inputs.
+const MAX_DECODE_PIXELS = 32_000_000;
+const MAX_DECODE_BYTES = 64 * 1024 * 1024;
 // A provider that refuses an image refuses every later request of the session too. Anthropic takes at most 8000 pixels a
 // side, OpenAI 30000 patches of 32 pixels.
 const MAX_IMAGE_SIDE = 8000;
@@ -31,6 +35,7 @@ export function imageSize(bytes, type) {
       if (format === 'VP8L') return [(bytes.readUInt32LE(21) & 0x3fff) + 1, ((bytes.readUInt32LE(21) >>> 14) & 0x3fff) + 1];
       return [bytes.readUInt16LE(26) & 0x3fff, bytes.readUInt16LE(28) & 0x3fff];
     }
+    if (type === 'image/bmp') return [bytes.readInt32LE(18), Math.abs(bytes.readInt32LE(22))];
     // JPEG: skip the segments before the frame header.
     for (let at = 2; bytes[at] === 0xff;) {
       const marker = bytes[at + 1];
@@ -42,18 +47,53 @@ export function imageSize(bytes, type) {
   return null;
 }
 
+async function previewImage(bytes, width, height) {
+  if (width <= 0 || height <= 0 || width * height > MAX_DECODE_PIXELS || bytes.length > MAX_DECODE_BYTES) return null;
+  try {
+    // This entry point embeds its WASM, so standalone Bun builds need no sidecar file.
+    const { PhotonImage, resize, SamplingFilter } = await import('@cf-wasm/photon/node');
+    const original = PhotonImage.new_from_byteslice(bytes);
+    let preview;
+    try {
+      if (original.get_width() !== width || original.get_height() !== height) return null;
+      const scale = Math.min(1, INLINE_IMAGE_SIDE / Math.max(width, height));
+      const w = Math.max(1, Math.round(width * scale));
+      const h = Math.max(1, Math.round(height * scale));
+      if (scale < 1) preview = resize(original, w, h, SamplingFilter.Triangle);
+      const png = (preview ?? original).get_bytes();
+      if (png.length > MAX_IMAGE_BASE64 * 3 / 4) return null;
+      return { w, h, data: Buffer.from(png).toString('base64') };
+    } finally {
+      preview?.free();
+      original.free();
+    }
+  } catch { return null; }
+}
+
 async function readImage(path, mimeType, shown) {
   const note = `Read image file ${shown} [${mimeType}]`;
+  const attached = (text, data, mimeType) => ({ content: [{ type: 'text', text }, { type: 'image', data, mimeType }] });
   const omitted = (why) => ({ content: [{ type: 'text', text: `${note}\n[Image omitted: ${why}]` }] });
-  if (mimeType === 'image/bmp') return omitted('could not be converted to a supported inline image format.');
   const bytes = await readFile(path);
   const [width, height] = imageSize(bytes, mimeType) ?? [0, 0];
+  const bmp = mimeType === 'image/bmp';
+  const oversized = Math.max(width, height) > INLINE_IMAGE_SIDE;
+  if (bmp || oversized) {
+    const preview = await previewImage(bytes, width, height);
+    if (preview) {
+      const change = oversized
+        ? `Resized from ${width}x${height} to ${preview.w}x${preview.h} pixels. Use bash to crop the original and read the crop if you need more detail.`
+        : `Converted ${width}x${height} BMP to PNG.`;
+      return attached(`${note}\n[${change}]`, preview.data, 'image/png');
+    }
+  }
+  if (bmp) return omitted('could not be converted to a supported inline image format.');
   if (Math.max(width, height) > MAX_IMAGE_SIDE || Math.ceil(width / 32) * Math.ceil(height / 32) > MAX_IMAGE_PATCHES) {
     return omitted(`${width}x${height} pixels is too large for the model. Make a smaller copy or crop it, and read that.`);
   }
   const data = bytes.toString('base64');
   if (data.length > MAX_IMAGE_BASE64) return omitted(`larger than the ${formatSize(MAX_IMAGE_BASE64)} inline image size limit.`);
-  return { content: [{ type: 'text', text: note }, { type: 'image', data, mimeType }] };
+  return attached(note, data, mimeType);
 }
 
 /** Lines start..end of an open file, holding only what can be shown, plus the file's line count. */
