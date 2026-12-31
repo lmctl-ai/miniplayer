@@ -16,6 +16,8 @@ Miniplayer is a small Node 20+ ESM harness for language models: pure `run` and `
 
 ## CI
 
+- CI is free for public repositories, and that is a main reason why this one is public. Use it on every push and never disable a workflow to save minutes. Limits on CI runs are for private repositories only.
+- Test locally before pushing to main, and do not wait for the run.
 - `.github/workflows/ci.yml` calls `node-leg.yml` for ubuntu, arm, macOS and Windows on Node 20 and 22, then a gate job.
 - Bun is not installed on CI runners, so the two Bun build tests in `tests/build-bun.test.js` skip with a stated reason unless Bun is present (the binary build test also needs linux-x64).
 
