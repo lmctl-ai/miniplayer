@@ -1,4 +1,5 @@
 import { MiniplayerError } from './errors.js';
+import { PROXY_PROVIDER } from './providers.js';
 
 export const MODEL_SELECTION_HINT = 'Specify -m/--model; list routed models with miniplayer models --routed.';
 
@@ -7,11 +8,11 @@ const PRE_CONNECT_CODES = new Set([
   'ENOTFOUND', 'EAI_AGAIN', 'EAI_FAIL', 'EAI_NODATA', 'EAI_NONAME', 'UND_ERR_CONNECT_TIMEOUT',
 ]);
 
-export function isFailoverError(error, { hasNext = true } = {}) {
+export function isFailoverError(error, { hasNext = true, proxy = false } = {}) {
   function eligible(current, ancestors) {
     if (!current || ancestors.has(current)) return false;
     const status = current.statusCode ?? current.status ?? current.response?.status;
-    if (Number.isInteger(status) && status >= 100) return status === 429 && hasNext;
+    if (Number.isInteger(status) && status >= 100) return (status === 429 || (proxy && status === 403)) && hasNext;
     if (current.name === 'AbortError' || current.name === 'TimeoutError') return false;
     const seen = new Set(ancestors).add(current);
     // Node may try multiple addresses. Every failure must be safe to retry.
@@ -25,17 +26,19 @@ export function isFailoverError(error, { hasNext = true } = {}) {
   return eligible(error, new Set());
 }
 
-/** Only HTTP 429 and failures known to precede sending advance to another provider. */
+/** Only HTTP 429, HTTP 403 from llmproxy, and failures known to precede sending advance to another candidate. */
 export async function generateFromPool(candidates, generate, { signal, debug } = {}) {
   for (const [index, candidate] of candidates.entries()) {
     const hasNext = index + 1 < candidates.length;
+    const proxy = candidate.record?.miniplayer?.provider === PROXY_PROVIDER
+      || candidate.selector?.startsWith(`${PROXY_PROVIDER}/`) === true;
     signal?.throwIfAborted();
     debug?.(`trying pool model "${candidate.selector}"`);
     try {
       return await generate(candidate, { hasNext });
     } catch (error) {
       signal?.throwIfAborted();
-      if (!isFailoverError(error, { hasNext })) throw error;
+      if (!isFailoverError(error, { hasNext, proxy })) throw error;
       debug?.(`pool model "${candidate.selector}" hit a failover error`);
     }
   }

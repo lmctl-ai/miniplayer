@@ -66,7 +66,18 @@ export function createProxyRecord(selector, records = []) {
   };
 }
 
+const nonemptyString = (value) => typeof value === 'string' && value.length > 0;
+
+export function hasProxyCredentials(config = {}, env = process.env) {
+  const settings = providerConfig(config, PROXY_PROVIDER);
+  return (nonemptyString(env[PROXY_URL_ENV]) || nonemptyString(settings.baseURL))
+    && (nonemptyString(env[PROXY_KEY_ENV]) || nonemptyString(settings.apiKey));
+}
+
 function proxyRoute(route, config, env) {
+  if (!Object.hasOwn(PROXY_ROUTES, route.upstream) || route.base_url !== null || route.key_env !== PROXY_KEY_ENV) {
+    throw new MiniplayerError(`Catalog route for "${route.id ?? PROXY_PROVIDER}" cannot use ${PROXY_PROVIDER} credentials`);
+  }
   const settings = providerConfig(config, PROXY_PROVIDER);
   const address = env[PROXY_URL_ENV] || settings.baseURL;
   if (!address) {
@@ -87,6 +98,9 @@ function proxyRoute(route, config, env) {
 function catalogRoute(record, config, env) {
   const route = record.miniplayer;
   const label = route.id ?? record.record_id;
+  if (route.provider === PROXY_PROVIDER || route.key_env === PROXY_KEY_ENV) {
+    throw new MiniplayerError(`Catalog route for "${label}" cannot use ${PROXY_PROVIDER} credentials`);
+  }
   if (route.sdk !== 'openai-compatible' && !SDK_FACTORIES[route.sdk]) {
     throw new MiniplayerError(`Unsupported sdk "${route.sdk}" for model "${label}"`);
   }
@@ -116,7 +130,7 @@ export function knownProviderRoutes(records = []) {
   const routes = new Map();
   for (const record of records) {
     const route = record?.miniplayer;
-    if (!route?.provider || routes.has(route.provider)) continue;
+    if (!route?.provider || route.provider === PROXY_PROVIDER || route.key_env === PROXY_KEY_ENV || routes.has(route.provider)) continue;
     routes.set(route.provider, {
       provider: route.provider, sdk: route.sdk, base_url: route.base_url ?? null, key_env: route.key_env ?? null,
     });
@@ -213,13 +227,33 @@ function retryAfterMs(value, now) {
   return Number.isFinite(date) ? Math.max(0, date - now) : undefined;
 }
 
+function withResponseMessage(error) {
+  if (!(error instanceof Error) || typeof error.responseBody !== 'string' || (error.data !== undefined && error.message)) {
+    return error;
+  }
+  const body = error.responseBody.trim();
+  if (!body) return error;
+  let detail;
+  try {
+    const parsed = JSON.parse(body);
+    detail = [parsed?.error?.message, parsed?.error, parsed?.message, parsed?.detail]
+      .find((value) => typeof value === 'string' && value.trim());
+  } catch {
+    if (!body.startsWith('<')) detail = body.split(/\r?\n/, 1)[0].slice(0, 500);
+  }
+  if (detail) error.message = detail.trim();
+  else if (!error.message && Number.isInteger(error.statusCode)) error.message = `HTTP ${error.statusCode}`;
+  return error;
+}
+
 async function requestWithBackoff(request, { signal, deadlineSignal, failoverOnRateLimit, retryClock }) {
   const { now, wait } = retryClock;
   let until;
   let backoff = 1000;
   while (true) {
     signal.throwIfAborted();
-    try { return await request(); } catch (error) {
+    try { return await request(); } catch (rawError) {
+      const error = withResponseMessage(rawError);
       signal.throwIfAborted();
       const status = error?.statusCode;
       if (status !== 503 && status !== 529 && (status !== 429 || failoverOnRateLimit)) throw error;

@@ -5,7 +5,7 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { catalogPool } from '../src/selection.js';
 import { generateFromPool, isFailoverError } from '../src/pool.js';
 import { main } from '../src/index.js';
-import { marked, memoryIo, routed, tempDir } from './helpers.js';
+import { marked, memoryIo, readSessions, routed, tempDir } from './helpers.js';
 
 const priced = (id, input, output, extra = {}) => marked(routed(id, {
   pricing: { input_per_1m_tokens: input, output_per_1m_tokens: output },
@@ -198,4 +198,96 @@ test('an explicit selector bypasses filtering and automatic probes', async () =>
     generate: async ({ record }) => record.miniplayer.id,
   }), 0);
   assert.deepEqual(io.output(), { stdout: 'openai/fixture-custom', stderr: '' });
+});
+
+test('without direct default keys, uses supported llmproxy defaults in price order from env or config', async () => {
+  const oldRoute = priced('openai/blocked', 0, 0);
+  const noTools = priced('openai/no-tools', 0.5, 0.5, { capabilities: { supports_function_calling: false } });
+  const unproxiedDefault = priced('moonshot/not-proxied', 0, 0);
+  const rows = [
+    priced('deepseek/unknown-price', 1, null),
+    ...records.slice().reverse(),
+    priced('gemini/fixture-c', 0.5, 1.5),
+    unproxiedDefault,
+    routed('openai/unmarked', { pricing: { input_per_1m_tokens: 0, output_per_1m_tokens: 0 } }),
+    oldRoute,
+    { ...oldRoute, miniplayer: null, blocked: { replacement: 'openai/fixture-a' } },
+    noTools,
+  ];
+  for (const [label, config, proxyEnv] of [
+    ['env', {}, { LLMPROXY_URL: 'https://proxy.example', LLMPROXY_KEY: 'proxy-fixture', TOGETHER_API_KEY: 'unrelated-non-default' }],
+    ['config', { provider: { llmproxy: { baseURL: 'https://proxy.example', apiKey: 'proxy-fixture' } } }, {}],
+    ['mixed', { provider: { llmproxy: { baseURL: 'https://proxy.example' } } }, { LLMPROXY_KEY: 'proxy-fixture' }],
+  ]) {
+    const withTools = await catalogPool(rows, { config, env: proxyEnv, fetchImpl: noFetch, requireTools: true });
+    assert.deepEqual(selected(withTools), [
+      'llmproxy/gemini/fixture-c',
+      'llmproxy/openai/fixture-a',
+      'llmproxy/anthropic/fixture-b',
+      'llmproxy/deepseek/unknown-price',
+    ], label);
+    const withoutTools = await catalogPool(rows, { config, env: proxyEnv, fetchImpl: noFetch, requireTools: false });
+    assert.deepEqual(selected(withoutTools)[0], 'llmproxy/openai/no-tools', label);
+  }
+});
+
+test('incomplete llmproxy settings still report no usable catalog default', async () => {
+  for (const [config, partialEnv] of [
+    [{}, { LLMPROXY_URL: 'https://proxy.example' }],
+    [{}, { LLMPROXY_KEY: 'proxy-fixture' }],
+    [{ provider: { llmproxy: { baseURL: 'https://proxy.example' } } }, {}],
+    [{ provider: { llmproxy: { apiKey: 'proxy-fixture' } } }, {}],
+  ]) {
+    const io = memoryIo();
+    assert.equal(await main(['run', 'hello'], io, {
+      env: partialEnv, loadConfig: async () => config, loadCatalog: async () => records, generate: noFetch,
+    }), 1);
+    assert.match(io.output().stderr, /^error: No usable catalog default\. Specify -m\/--model;/);
+  }
+});
+
+test('an own provider key goes first even when a cheaper default could go through llmproxy', async () => {
+  for (const [config, mixedEnv] of [
+    [{}, { ANTHROPIC_API_KEY: 'own-a', LLMPROXY_URL: 'https://proxy.example', LLMPROXY_KEY: 'proxy-k' }],
+    [{ provider: { anthropic: { apiKey: 'own-a' }, llmproxy: { baseURL: 'https://proxy.example', apiKey: 'proxy-k' } } }, {}],
+  ]) {
+    const pool = await catalogPool(records, { config, env: mixedEnv, fetchImpl: noFetch });
+    assert.deepEqual(selected(pool), ['anthropic/fixture-b']);
+  }
+});
+
+test('HTTP 403 fails over only for llmproxy candidates with a next option, and HTTP 402 never fails over', () => {
+  assert.equal(isFailoverError({ statusCode: 403 }, { hasNext: true, proxy: false }), false);
+  assert.equal(isFailoverError({ statusCode: 403 }, { hasNext: true, proxy: true }), true);
+  assert.equal(isFailoverError({ statusCode: 403 }, { hasNext: false, proxy: true }), false);
+  assert.equal(isFailoverError({ statusCode: 402 }, { hasNext: true, proxy: true }), false);
+  assert.equal(isFailoverError({ statusCode: 402 }, { hasNext: true, proxy: false }), false);
+});
+
+test('automatic chat through llmproxy logs the choice, writes it to the session, and resumes it', async (t) => {
+  const home = tempDir(t);
+  const proxyEnv = { MINIPLAYER_HOME: home, LLMPROXY_URL: 'https://proxy.example', LLMPROXY_KEY: 'proxy-secret' };
+  const calls = [];
+  const io = memoryIo('hello\n');
+  assert.equal(await main(['chat'], io, {
+    env: proxyEnv, loadConfig: async () => ({ contextFiles: false }), loadCatalog: async () => [...records].reverse(),
+    generate: async ({ record }) => { calls.push(record.miniplayer.id); return 'first reply'; },
+  }), 0);
+  assert.equal(io.output().stdout, 'first reply\n');
+  assert.match(io.output().stderr, /^model: llmproxy\/openai\/fixture-a\nsession: [^\n]+\n$/);
+  const [stored] = readSessions(home);
+  assert.deepEqual(
+    stored.entries.filter((entry) => entry.type === 'model_change').map(({ provider, modelId }) => ({ provider, modelId })),
+    [{ provider: 'llmproxy', modelId: 'openai/fixture-a' }],
+  );
+  assert.equal(stored.messages.find((m) => m.role === 'assistant').provider, 'llmproxy');
+  assert.equal(stored.messages.find((m) => m.role === 'assistant').model, 'openai/fixture-a');
+
+  const resumedIo = memoryIo('again\n');
+  assert.equal(await main(['chat', '--session', stored.header.id], resumedIo, {
+    env: proxyEnv, loadConfig: async () => ({ contextFiles: false }),
+    loadCatalog: async () => [priced('gemini/cheaper', 0.1, 0.1), ...records],
+    generate: async ({ record }) => { calls.push(record.miniplayer.id); return 'second reply'; },
+  }), 0);
+  assert.deepEqual(calls, ['llmproxy/openai/fixture-a', 'llmproxy/openai/fixture-a']);
 });
