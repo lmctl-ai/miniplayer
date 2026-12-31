@@ -89,8 +89,8 @@ export async function catalogPool(records, { config = {}, env = process.env, fet
     return passthrough && usable(singleton) ? { ...singleton, miniplayer: passthrough.miniplayer } : null;
   }));
   signal?.throwIfAborted();
-  const ownKeyed = envCandidates.length ? envCandidates : configCandidates;
-  const direct = [...ownKeyed, ...local.filter(Boolean)];
-  return (direct.length ? direct : proxied).sort((a, b) => priceOf(a) - priceOf(b))
+  const direct = [...envCandidates, ...local.filter(Boolean)];
+  const chosen = direct.length ? direct : configCandidates.length ? configCandidates : proxied;
+  return chosen.sort((a, b) => priceOf(a) - priceOf(b))
     .map(record => ({ record, selector: record.miniplayer.id }));
 }

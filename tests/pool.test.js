@@ -273,26 +273,36 @@ test('environment provider keys win over cheaper config apiKey fallbacks', async
   assert.deepEqual(selected(configOnly), ['openai/fixture-a', 'anthropic/fixture-b']);
 });
 
-test('an installed local model wins over paid llmproxy defaults', async () => {
+test('an installed local model wins over config apiKeys and paid llmproxy defaults (price 0 and unknown)', async () => {
   const fallbackRoute = routed('ollama/unmarked');
   const localDefault = priced('ollama/preferred', 0, 0);
   const proxyEnv = { LLMPROXY_URL: 'https://proxy.example', LLMPROXY_KEY: 'proxy-k' };
-  for (const [rows, installed, expected] of [
-    [[fallbackRoute, ...records], ['other:tag'], ['ollama/other:tag']],
-    [[fallbackRoute, localDefault, ...records], ['other:tag', 'preferred:latest'], ['ollama/preferred']],
+  const configWithKeys = {
+    provider: {
+      openai: { apiKey: 'cfg-o' },
+      anthropic: { apiKey: 'cfg-a' },
+      llmproxy: { baseURL: 'https://proxy.example', apiKey: 'proxy-k' },
+    },
+  };
+  for (const [label, rows, installed, expected] of [
+    ['unknown local price vs proxy env', [fallbackRoute, ...records], ['other:tag'], ['ollama/other:tag']],
+    ['zero local price vs proxy env', [fallbackRoute, localDefault, ...records], ['other:tag', 'preferred:latest'], ['ollama/preferred']],
+    ['unknown local price vs config apiKey', [fallbackRoute, ...records], ['other:tag'], ['ollama/other:tag']],
+    ['zero local price vs config apiKey', [fallbackRoute, localDefault, ...records], ['other:tag', 'preferred:latest'], ['ollama/preferred']],
   ]) {
     const pool = await catalogPool(rows, {
-      env: proxyEnv,
+      config: label.includes('config apiKey') ? configWithKeys : {},
+      env: label.includes('config apiKey') ? {} : proxyEnv,
       fetchImpl: async () => Response.json({ data: installed.map((id) => ({ id })) }),
     });
-    assert.deepEqual(selected(pool), expected);
+    assert.deepEqual(selected(pool), expected, label);
   }
 
   const io = memoryIo();
   const seen = [];
   assert.equal(await main(['run', 'hello'], io, {
-    env: proxyEnv,
-    loadConfig: async () => ({}),
+    env: {},
+    loadConfig: async () => configWithKeys,
     loadCatalog: async () => [fallbackRoute, ...records],
     fetch: async () => Response.json({ data: [{ id: 'other:tag' }] }),
     generate: async ({ record }) => { seen.push(record.miniplayer.id); return 'local ok'; },

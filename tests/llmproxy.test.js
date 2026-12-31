@@ -54,6 +54,41 @@ for (const [label, urlSet, keySet] of [
   });
 }
 
+for (const [label, proxyConfig, urlSet, keySet] of [
+  ['only the config address', { baseURL: 'https://proxy-cfg.example' }, 'yes', 'no'],
+  ['only the config key', { apiKey: 'cfg-proxy-secret' }, 'no', 'yes'],
+  ['both config settings', { baseURL: 'https://proxy-cfg.example', apiKey: 'cfg-proxy-secret' }, 'yes', 'yes'],
+]) {
+  test(`providers reports llmproxy from config with ${label} and never prints values`, async () => {
+    const runtime = {
+      loadCatalog: async () => [listed],
+      loadConfig: async () => ({ provider: { llmproxy: proxyConfig } }),
+      env: { ANTHROPIC_API_KEY: env.ANTHROPIC_API_KEY },
+    };
+    for (const args of [[], ['--json']]) {
+      const io = memoryIo();
+      assert.equal(await execute(['providers', ...args], io, runtime), 0);
+      const { stdout, stderr } = io.output();
+      for (const secret of ['https://proxy-cfg.example', 'cfg-proxy-secret', env.ANTHROPIC_API_KEY]) {
+        assert.ok(!(stdout + stderr).includes(secret));
+      }
+      if (args.length) {
+        assert.deepEqual(JSON.parse(stdout), [
+          { provider: 'anthropic', sdk: 'anthropic', base_url: null, key_env: 'ANTHROPIC_API_KEY', key_set: 'yes' },
+          { provider: 'llmproxy', sdk: null, base_url: null, key_env: 'LLMPROXY_KEY', key_set: keySet, url_env: 'LLMPROXY_URL', url_set: urlSet },
+        ]);
+      } else {
+        assert.equal(
+          stdout,
+          `provider\tsdk\tbase_url\tkey_env\tkey_set\turl_env\turl_set\n`
+          + `anthropic\tanthropic\t-\tANTHROPIC_API_KEY\tyes\t-\t-\n`
+          + `llmproxy\t-\t-\tLLMPROXY_KEY\t${keySet}\tLLMPROXY_URL\t${urlSet}\n`,
+        );
+      }
+    }
+  });
+}
+
 test('llmproxy ids use the path of each provider and only the app key', () => {
   for (const [id, baseURL, modelId, kind] of [
     ['openai/gpt-x', 'https://proxy.example/openai/v1', 'gpt-x', 'native'],

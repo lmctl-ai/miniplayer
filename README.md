@@ -105,11 +105,11 @@ The route alone decides the SDK (`anthropic`, `openai`, `google` or `openai-comp
 key env var, so miniplayer needs no provider table of its own.
 
 Without `-m` or a saved model, miniplayer tries lmprice's marked defaults (`miniplayer.default: true`) in order
-of combined input and output price, with unknown prices last. Environment keys go first; config `provider.<name>.apiKey`
-fallbacks are used only when no default has an environment key.
+of combined input and output price, with unknown prices last. Environment keys and an installed keyless local server
+go first (a local server uses its marked default if installed, or its sole listed model if there is exactly one).
 Blocked models are skipped, and defaults known not to support tools are only used when no tools are sent.
-A keyless local server uses its marked default if installed, or its sole listed model if there is exactly one.
-If there is neither an own-key default nor an installed local model, and both `llmproxy` settings are present
+Config `provider.<name>.apiKey` fallbacks count only when there is neither an environment key nor a local model.
+If there is still no direct candidate, and both `llmproxy` settings are present
 (`LLMPROXY_URL` and `LLMPROXY_KEY`, or `provider.llmproxy` in the config), miniplayer tries the catalog's supported
 defaults through `llmproxy` as `llmproxy/<provider>/<model>` in the same price order.
 If the catalog has no default marks or none can be used, specify `-m`; see `miniplayer models --routed`.
@@ -388,11 +388,12 @@ miniplayer providers
 miniplayer providers --json
 ```
 
-If either `LLMPROXY_URL` or `LLMPROXY_KEY` is nonempty, `providers` also lists `llmproxy`.
+If either `LLMPROXY_URL` or `LLMPROXY_KEY` is nonempty (or `provider.llmproxy.baseURL` or `provider.llmproxy.apiKey`
+is set in the config), `providers` also lists `llmproxy`.
 Its `url_env` and `key_env` name the variables, and `url_set` and `key_set` report `yes` or `no`
-independently. Neither variable's value is shown. The proxy has no fixed SDK or base URL;
+independently. Neither the address nor the key value is ever shown. The proxy has no fixed SDK or base URL;
 those fields appear as `-` in text and `null` in JSON. The text table adds `url_env` and `url_set`
-columns only when the proxy is listed. These statuses describe the environment, not config fallbacks.
+columns only when the proxy is listed.
 
 Run one-shot prompt:
 
