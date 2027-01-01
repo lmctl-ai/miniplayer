@@ -125,7 +125,8 @@ defaults through `llmproxy` as `llmproxy/<provider>/<model>` in the same price o
 If the catalog has no default marks or none can be used, specify `-m`; see `miniplayer models --routed`.
 
 Miniplayer prints each automatically attempted model to stderr. Requests stream on the wire on every route over
-`node:http`/`node:https`, so providers that think silently past 5 minutes are not cut off by runtime HTTP defaults.
+`node:http`/`node:https` (honoring `HTTP_PROXY`, `HTTPS_PROXY`, and `NO_PROXY`), so providers that think silently
+past 5 minutes are not cut off by runtime HTTP defaults.
 Before the first model step succeeds, automatic selection moves to the next candidate, if any, on HTTP 429, HTTP 403
 from `llmproxy` (model refused for that key), connection refused, host or network unreachable, DNS failure, or connect
 timeout (30s). If `llmproxy` returns HTTP 402

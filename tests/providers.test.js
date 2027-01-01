@@ -1,12 +1,15 @@
 import './isolate.js';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import { once } from 'node:events';
-import { createServer } from 'node:http';
+import http, { createServer } from 'node:http';
+import https from 'node:https';
+import net from 'node:net';
 import test from 'node:test';
 
 import { marked, memoryIo, openaiSse, routed, tempDir } from './helpers.js';
 import { main } from '../src/index.js';
-import { createFetch, createModel, generateStep, hasProviderCredential, parseRateLimitError, tryAgainMs } from '../src/providers.js';
+import { createFetch, createModel, generateStep, hasProviderCredential, parseRateLimitError, resolveProxyUrl, tryAgainMs } from '../src/providers.js';
 
 test('requires the key a route names before creating a model', () => {
   assert.throws(() => createModel(routed('openrouter/vendor/model'), {}, {}), /Missing API key.*OPENROUTER_API_KEY/);
@@ -459,4 +462,203 @@ test('TPM 429 with "try again in N s" waits up to 60s across >3 attempts, floors
   await assert.rejects(generateStep({ ...fixtureStep, config: tiny.config, retryClock: tinyClock }), { statusCode: 429 });
   assert.equal(tinyClock.waits.slice(0, 5).join(','), '250,250,250,8000,10000');
   assert.ok(tiny.requests.length <= 16);
+});
+
+function selfSignedLocalhostCert() {
+  const derLen = (n) => {
+    if (n < 128) return Buffer.from([n]);
+    const bytes = [];
+    for (let x = n; x > 0; x >>= 8) bytes.unshift(x & 0xff);
+    return Buffer.from([0x80 | bytes.length, ...bytes]);
+  };
+  const der = (tag, ...parts) => { const body = Buffer.concat(parts); return Buffer.concat([Buffer.from([tag]), derLen(body.length), body]); };
+  const derInt = (buf) => der(0x02, buf[0] & 0x80 ? Buffer.concat([Buffer.from([0]), buf]) : buf);
+  const derOid = (nums) => {
+    const out = [nums[0] * 40 + nums[1]];
+    for (const n of nums.slice(2)) {
+      const g = [n & 0x7f];
+      for (let x = n >> 7; x > 0; x >>= 7) g.unshift(0x80 | (x & 0x7f));
+      out.push(...g);
+    }
+    return der(0x06, Buffer.from(out));
+  };
+  const derSeq = (...parts) => der(0x30, ...parts);
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+  const algId = derSeq(derOid([1, 2, 840, 10045, 4, 3, 2]));
+  const name = derSeq(der(0x31, derSeq(derOid([2, 5, 4, 3]), der(0x0c, Buffer.from('localhost')))));
+  const validity = derSeq(der(0x17, Buffer.from('200101000000Z')), der(0x17, Buffer.from('491231235959Z')));
+  const basicConstraints = derSeq(derOid([2, 5, 29, 19]), Buffer.from([0x01, 0x01, 0xff]), der(0x04, derSeq(Buffer.from([0x01, 0x01, 0xff]))));
+  const san = derSeq(derOid([2, 5, 29, 17]), der(0x04, derSeq(der(0x82, Buffer.from('localhost')), der(0x87, Buffer.from([127, 0, 0, 1])))));
+  const tbs = derSeq(
+    der(0xa0, derInt(Buffer.from([2]))), derInt(Buffer.from([1])), algId, name, validity, name,
+    publicKey.export({ type: 'spki', format: 'der' }), der(0xa3, derSeq(basicConstraints, san)),
+  );
+  const certDer = derSeq(tbs, algId, der(0x03, Buffer.from([0]), crypto.sign('sha256', tbs, privateKey)));
+  return {
+    cert: `-----BEGIN CERTIFICATE-----\n${certDer.toString('base64').match(/.{1,64}/g).join('\n')}\n-----END CERTIFICATE-----\n`,
+    key: privateKey.export({ type: 'pkcs8', format: 'pem' }),
+  };
+}
+
+test('resolveProxyUrl honors HTTP_PROXY, HTTPS_PROXY, and NO_PROXY rules', () => {
+  const httpTarget = new URL('http://api.example.com/v1');
+  const httpsTarget = new URL('https://api.example.com/v1');
+
+  assert.equal(resolveProxyUrl(httpTarget, {})?.href, undefined);
+  assert.equal(resolveProxyUrl(httpTarget, { HTTP_PROXY: 'http://upper:8080', http_proxy: 'http://lower:8080' })?.href, 'http://lower:8080/');
+  assert.equal(resolveProxyUrl(httpsTarget, { HTTP_PROXY: 'http://only-http:8080' }), null);
+  assert.equal(resolveProxyUrl(httpsTarget, { HTTPS_PROXY: 'proxy.corp:8443' })?.href, 'http://proxy.corp:8443/');
+  assert.equal(resolveProxyUrl(httpsTarget, { HTTPS_PROXY: 'http://upper:8080', https_proxy: 'https://lower:8443' })?.href, 'https://lower:8443/');
+  assert.throws(() => resolveProxyUrl(httpsTarget, { HTTPS_PROXY: 'socks5://proxy:1080' }), /Unsupported proxy protocol/);
+
+  // NO_PROXY matching: wildcard, domain suffix, port, IPv6, no false substring matches.
+  const proxyEnv = { HTTP_PROXY: 'http://p:8080', HTTPS_PROXY: 'http://p:8080' };
+  assert.equal(resolveProxyUrl(httpsTarget, { ...proxyEnv, NO_PROXY: '*' }), null);
+  assert.equal(resolveProxyUrl(httpsTarget, { ...proxyEnv, NO_PROXY: '.example.com' }), null);
+  assert.equal(resolveProxyUrl(new URL('https://example.com/'), { ...proxyEnv, NO_PROXY: '.example.com' }), null);
+  assert.equal(resolveProxyUrl(new URL('https://notexample.com/'), { ...proxyEnv, NO_PROXY: '.example.com' })?.href, 'http://p:8080/');
+  assert.equal(resolveProxyUrl(new URL('http://localhost:11434/v1'), { ...proxyEnv, no_proxy: 'localhost:11434' }), null);
+  assert.equal(resolveProxyUrl(new URL('http://localhost:11435/v1'), { ...proxyEnv, no_proxy: 'localhost:11434' })?.href, 'http://p:8080/');
+  assert.equal(resolveProxyUrl(new URL('http://[::1]:8080/v1'), { ...proxyEnv, NO_PROXY: '[::1]:8080' }), null);
+});
+
+test('createFetch and generateStep honor HTTP_PROXY and NO_PROXY through a fake HTTP proxy', async (t) => {
+  const targetSeen = [];
+  const target = createServer((req, res) => {
+    targetSeen.push({ url: req.url, auth: req.headers.authorization, proxyAuth: req.headers['proxy-authorization'] });
+    req.resume();
+    req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.end(openaiSse({ id: 'p1', model: 'm', content: 'via-http-proxy' }));
+    });
+  });
+
+  const proxySeen = [];
+  const proxy = createServer((req, res) => {
+    proxySeen.push({ url: req.url, proxyAuth: req.headers['proxy-authorization'] });
+    const upstream = new URL(req.url);
+    const headers = { ...req.headers };
+    delete headers['proxy-authorization'];
+    const fwd = http.request({
+      hostname: upstream.hostname, port: upstream.port, path: `${upstream.pathname}${upstream.search}`,
+      method: req.method, headers,
+    }, (upRes) => {
+      res.writeHead(upRes.statusCode, upRes.headers);
+      upRes.pipe(res);
+    });
+    req.pipe(fwd);
+  });
+
+  for (const srv of [target, proxy]) {
+    srv.listen(0, '127.0.0.1');
+    await once(srv, 'listening');
+    t.after(() => { srv.closeAllConnections(); return new Promise((resolve) => srv.close(resolve)); });
+  }
+
+  const targetBase = `http://127.0.0.1:${target.address().port}/v1`;
+  const proxyUrl = `http://user:s3cr3t@127.0.0.1:${proxy.address().port}`;
+  const config = { provider: { deepseek: { baseURL: targetBase } } };
+
+  const proxied = await generateStep({
+    record: routed('deepseek/m'),
+    config,
+    env: { DEEPSEEK_API_KEY: 'api-key', HTTP_PROXY: proxyUrl },
+    messages: [{ role: 'user', content: 'hi' }],
+  });
+  assert.equal(proxied.text, 'via-http-proxy');
+  assert.equal(proxySeen.length, 1);
+  assert.equal(proxySeen[0].url, `${targetBase}/chat/completions`);
+  assert.equal(proxySeen[0].proxyAuth, `Basic ${Buffer.from('user:s3cr3t').toString('base64')}`);
+  assert.equal(targetSeen[0].auth, 'Bearer api-key');
+
+  // NO_PROXY bypasses the proxy completely.
+  const direct = await generateStep({
+    record: routed('deepseek/m'),
+    config,
+    env: { DEEPSEEK_API_KEY: 'api-key', HTTP_PROXY: proxyUrl, NO_PROXY: '127.0.0.1' },
+    messages: [{ role: 'user', content: 'hi' }],
+  });
+  assert.equal(direct.text, 'via-http-proxy');
+  assert.equal(proxySeen.length, 1);
+  assert.equal(targetSeen.length, 2);
+});
+
+test('createFetch honors HTTPS_PROXY CONNECT tunnels, Proxy-Authorization, NO_PROXY, CONNECT errors, and redirect refusal', async (t) => {
+  const { cert, key } = selfSignedLocalhostCert();
+  const targetSeen = [];
+  const target = https.createServer({ key, cert }, (req, res) => {
+    targetSeen.push({ url: req.url, auth: req.headers.authorization, proxyAuth: req.headers['proxy-authorization'] });
+    req.resume();
+    req.on('end', () => {
+      if (req.url === '/redirect') {
+        res.writeHead(307, { location: 'https://other.example/' });
+        res.end();
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.end('data: hello-https-proxy\n\n');
+    });
+  });
+
+  const connects = [];
+  const openSockets = new Set();
+  let rejectWith407 = false;
+  const proxy = createServer();
+  proxy.on('connect', (req, clientSocket, head) => {
+    connects.push({ authority: req.url, proxyAuth: req.headers['proxy-authorization'] });
+    openSockets.add(clientSocket);
+    clientSocket.once('close', () => openSockets.delete(clientSocket));
+    if (rejectWith407) {
+      clientSocket.end('HTTP/1.1 407 Proxy Authentication Required\r\n\r\n');
+      return;
+    }
+    const [host, port] = req.url.split(':');
+    const upstream = net.connect(Number(port), host, () => {
+      clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+      if (head.length) upstream.write(head);
+      upstream.pipe(clientSocket);
+      clientSocket.pipe(upstream);
+    });
+    openSockets.add(upstream);
+    upstream.once('close', () => openSockets.delete(upstream));
+    upstream.on('error', () => clientSocket.destroy());
+    clientSocket.on('error', () => upstream.destroy());
+  });
+
+  for (const srv of [target, proxy]) {
+    srv.listen(0, '127.0.0.1');
+    await once(srv, 'listening');
+    t.after(() => {
+      for (const s of openSockets) s.destroy();
+      srv.closeAllConnections();
+      return new Promise((resolve) => srv.close(resolve));
+    });
+  }
+
+  const targetOrigin = `https://127.0.0.1:${target.address().port}`;
+  const proxyUrl = `http://alice:p%40ss@127.0.0.1:${proxy.address().port}`;
+
+  // 1. HTTPS request tunnels through CONNECT proxy with Proxy-Authorization stripped before upstream.
+  const proxiedFetch = createFetch({ env: { HTTPS_PROXY: proxyUrl }, tlsOptions: { ca: cert } });
+  const res = await proxiedFetch(`${targetOrigin}/v1/stream`, { headers: { authorization: 'Bearer secret-token' } });
+  assert.equal(res.status, 200);
+  assert.equal(await res.text(), 'data: hello-https-proxy\n\n');
+  assert.equal(connects.length, 1);
+  assert.equal(connects[0].authority, `127.0.0.1:${target.address().port}`);
+  assert.equal(connects[0].proxyAuth, `Basic ${Buffer.from('alice:p@ss').toString('base64')}`);
+  assert.equal(targetSeen[0].auth, 'Bearer secret-token');
+  assert.equal(targetSeen[0].proxyAuth, undefined);
+
+  // 2. Redirects from upstream through a proxy are still refused.
+  await assert.rejects(proxiedFetch(`${targetOrigin}/redirect`), /Redirect is not allowed/);
+
+  // 3. NO_PROXY bypasses the CONNECT proxy and connects directly over TLS.
+  const bypassFetch = createFetch({ env: { HTTPS_PROXY: proxyUrl, NO_PROXY: '127.0.0.1' }, tlsOptions: { ca: cert } });
+  const directRes = await bypassFetch(`${targetOrigin}/v1/direct`);
+  assert.equal(await directRes.text(), 'data: hello-https-proxy\n\n');
+  assert.equal(connects.length, 2); // unchanged from #1 + #2
+
+  // 4. Non-200 CONNECT response (e.g. 407) surfaces a clear error.
+  rejectWith407 = true;
+  await assert.rejects(proxiedFetch(`${targetOrigin}/v1/stream`), /Proxy CONNECT failed: HTTP 407/);
 });
