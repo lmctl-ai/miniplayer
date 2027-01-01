@@ -34,16 +34,20 @@ lmctl install miniplayer
 Standalone executables with zero Node or dependency requirements are published on [GitHub Releases](https://github.com/lmctl-ai/miniplayer/releases) for Linux (`x64`, `arm64`), macOS (`arm64`, `x64`), and Windows (`x64`):
 
 ```sh
-# Download the latest binary and checksums for your platform
+# Download the latest binary and checksums for your platform (a bare Ubuntu needs `apt install curl ca-certificates` first)
 curl -LO https://github.com/lmctl-ai/miniplayer/releases/latest/download/miniplayer-linux-x64
 curl -LO https://github.com/lmctl-ai/miniplayer/releases/latest/download/SHA256SUMS
 
 # Verify checksum
 sha256sum --check --ignore-missing SHA256SUMS
 
-chmod +x miniplayer-linux-x64
-./miniplayer-linux-x64 --version
+# Put it on your PATH under the name the commands below use
+sudo install -m 755 miniplayer-linux-x64 /usr/local/bin/miniplayer
+miniplayer --version
 ```
+
+The standalone program loads no `.env` or `bunfig.toml` from the current folder. An external tool that is a
+`.js` file needs `node` on PATH.
 
 ### From Source (Node 20+)
 
@@ -168,7 +172,7 @@ miniplayer chat -m ollama/qwen2.5:14b --no-tools --no-context-files
 - `Ctrl-C` cancels a running turn, including its commands; at the prompt it leaves (when stdin is not a terminal, `SIGINT` stops the run like `SIGTERM`).
 - On exit (including `SIGTERM` or `SIGINT`), the session id is printed to stderr. When stdin is not a terminal and the last turn failed, `chat` exits non-zero. Every command accepts `--help`. Without `-m`, `--session` keeps the model that answered last.
 - `--wrapup` asks the model, on exit, to save what is worth keeping into `durable-memory/` (see "Durable memory").
-- `miniplayer` without arguments and with piped stdin is `miniplayer run`.
+- Without a command name, piped input is `miniplayer run` (no tools), with `-m` too; only a terminal starts `chat`.
 
 ### 2. Pure one-shot prompt (`miniplayer run`)
 

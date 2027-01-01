@@ -7,7 +7,10 @@ function defaultPackageRoot() {
   return fileURLToPath(new URL('..', import.meta.url));
 }
 
-export function readPackageVersion(root = defaultPackageRoot()) {
+export function readPackageVersion(root) {
+  // The standalone program has no package.json beside it.
+  if (root === undefined && typeof __BUILD_VERSION__ !== 'undefined') return __BUILD_VERSION__;
+  root ??= defaultPackageRoot();
   try {
     const raw = readFileSync(join(root, 'package.json'), 'utf8');
     const parsed = JSON.parse(raw);

@@ -68,6 +68,8 @@ jobs:
           ./dist/miniplayer-linux-x64 --version
           ./dist/miniplayer-linux-x64 --help
           echo "smoke test" | ./dist/miniplayer-linux-x64 run -m mock/Echo
+          # No release of a program that loads the bunfig.toml or .env of the folder it is started in.
+          scripts/check-folder-files.sh dist/miniplayer-linux-x64
       - name: bundle licenses and update checksums
         run: |
           set -euo pipefail

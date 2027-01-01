@@ -533,3 +533,9 @@ test('mutation check: restoring || true swallows lookup fault and fails safety c
     repo.cleanup();
   }
 });
+
+test('no release of a program that loads files of the folder it is started in', () => {
+  const content = readFileSync(workflowPath, 'utf8');
+  const build = content.slice(content.indexOf('\n  build:'), content.indexOf('\n  publish:'));
+  assert.match(build, /^ +scripts\/check-folder-files\.sh dist\/miniplayer-linux-x64$/m);
+});

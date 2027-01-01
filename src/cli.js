@@ -25,6 +25,7 @@ export const HELP = `Usage:
   miniplayer --version
   miniplayer --help
 
+Without a command name, a terminal starts chat; piped input is run (no tools), with -m too.
 Prompts and classification input default to stdin. Without -m, use the saved model or choose from the current catalog.
 A model id is always <provider>/<model>. Export the provider's key; "miniplayer providers" shows which one.
 chat and acp can read, edit and write files and run commands. Permission levels: read-only, workspace, full (default).
@@ -96,6 +97,9 @@ List routed providers and credential status (never key values).
 List stored sessions for the current working directory.
 `,
 };
+
+const CHAT_OPTIONS = ['-m', '--model', '--session', '--permissions', '--no-tools', '--system', '--system-file', '--context-files',
+  '--no-context-files', '--wrapup', '--no-wrapup'];
 
 const SIGNAL_EXIT = { SIGHUP: 129, SIGINT: 130, SIGTERM: 143 };
 
@@ -390,7 +394,8 @@ async function runCommand(args, io, runtime, preloadedPrompt) {
     for (const [name, handler] of signalHandlers) process.removeListener(name, handler);
   }
   if (options.json) io.stdout.write(`${JSON.stringify({ sessionId: transcript.id, text })}\n`);
-  else io.stdout.write(text);
+  // A terminal gets its prompt on a new line; a pipe or file gets the text alone, as before.
+  else io.stdout.write(io.stdout.isTTY && !text.endsWith('\n') ? `${text}\n` : text);
   if (options.session && !options.json) io.stderr.write(`session: ${transcript.id}\n`);
   if (options.wrapUp) await wrapUp(agent, io);
   return 0;
@@ -663,6 +668,11 @@ export async function execute(args, io, dependencies = {}) {
   if (args[0] === '--version' || args[0] === '-v' || args[0] === '-V' || args[0] === 'version') {
     io.stdout.write(`miniplayer ${resolveVersionDisplay()}\n`);
     return 0;
+  }
+
+  // Options without a command name: chat on a terminal, the tool-free run when input is piped.
+  if (CHAT_OPTIONS.includes(args[0])) {
+    return io.stdin?.isTTY ? chatCommand(args, io, runtime) : runCommand(args, io, runtime);
   }
 
   const [command, ...commandArgs] = args;

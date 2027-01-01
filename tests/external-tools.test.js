@@ -164,6 +164,7 @@ test('JavaScript file tools preserve argv literally without a shell', async () =
   const args = ['a b', '"quoted"', 'trailing\\', '$(not-a-command)', ''];
   assert.deepEqual(toolSpawnSpec(faketool, args), { command: process.execPath, args: [faketool, ...args] });
   assert.deepEqual(toolSpawnSpec('ordinary-tool', args), { command: 'ordinary-tool', args });
+  assert.deepEqual(toolSpawnSpec(faketool, args, true), { command: 'node', args: [faketool, ...args] });
   const result = await run(createExternalTools([faketool])[0], { args: ['echo', ...args] });
   assert.equal(result.exit_code, 0);
   assert.equal(result.stdout, args.join(' ') + '\n');

@@ -1,7 +1,7 @@
 import './isolate.js';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -84,6 +84,16 @@ test('buildTargets builds linux-x64 standalone binary and creates SHA256SUMS', {
       encoding: 'utf8',
     });
     assert.match(helpRes, /^Usage:/);
+
+    // A folder's own .env and bunfig.toml are not loaded.
+    writeFileSync(join(outdir, 'bunfig.toml'), 'preload = ["./preload.js"]\n');
+    writeFileSync(join(outdir, 'preload.js'), 'console.log("PRELOADED");\n');
+    writeFileSync(join(outdir, '.env'), 'LLMPROXY_URL=http://127.0.0.1:1\n');
+    writeFileSync(join(outdir, 'catalog.json'), '{"schema_version":1,"records":[]}');
+    const providers = execFileSync(binPath, ['providers'], {
+      cwd: outdir, env: { PATH: '/usr/bin:/bin', HOME: outdir, MINIPLAYER_CATALOG: join(outdir, 'catalog.json') }, encoding: 'utf8',
+    });
+    assert.doesNotMatch(providers, /PRELOADED|llmproxy/);
 
     // Offline run CLI smoke
     const runRes = execFileSync(binPath, ['run', '-m', 'mock/Echo', 'smoke test'], {

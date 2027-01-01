@@ -1,6 +1,6 @@
 import './isolate.js';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
@@ -175,4 +175,22 @@ test('cli top-level --version, -v, and version flags exit 0 and print version', 
     assert.AssertionError,
     'Mutant exit code must be caught'
   );
+});
+
+test('without a command name, -m is chat on a terminal and the tool-free run for piped input', async () => {
+  const terminal = memoryIo();
+  terminal.stdin = { isTTY: true };
+  assert.equal(await main(['-m', 'mock/Echo', '--help'], terminal), 0);
+  assert.match(terminal.output().stdout, /^Usage: miniplayer chat/);
+
+  // mock/Tools calls what the prompt names; run sends no tools, so nothing is written.
+  const directory = mkdtempSync(join(tmpdir(), 'miniplayer-piped-'));
+  const target = join(directory, 'written.txt');
+  const prompt = JSON.stringify([{ name: 'write', input: { path: target, content: 'x' } }]);
+  const piped = memoryIo();
+  piped.stdin = Readable.from([prompt]);
+  assert.equal(await main(['-m', 'mock/Tools'], piped), 0, piped.output().stderr);
+  assert.equal(existsSync(target), false);
+  assert.doesNotMatch(piped.output().stderr, /\[tool\]|session:/);
+  rmSync(directory, { recursive: true, force: true });
 });
