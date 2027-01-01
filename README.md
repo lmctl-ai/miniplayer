@@ -34,16 +34,20 @@ lmctl install miniplayer
 Standalone executables with zero Node or dependency requirements are published on [GitHub Releases](https://github.com/lmctl-ai/miniplayer/releases) for Linux (`x64`, `arm64`), macOS (`arm64`, `x64`), and Windows (`x64`):
 
 ```sh
-# Download the latest binary and checksums for your platform
+# Download the latest binary and checksums for your platform (a bare Ubuntu needs `apt install curl ca-certificates` first)
 curl -LO https://github.com/lmctl-ai/miniplayer/releases/latest/download/miniplayer-linux-x64
 curl -LO https://github.com/lmctl-ai/miniplayer/releases/latest/download/SHA256SUMS
 
 # Verify checksum
 sha256sum --check --ignore-missing SHA256SUMS
 
-chmod +x miniplayer-linux-x64
-./miniplayer-linux-x64 --version
+# Put it on your PATH under the name the commands below use
+sudo install -m 755 miniplayer-linux-x64 /usr/local/bin/miniplayer
+miniplayer --version
 ```
+
+The standalone program loads no `.env` or `bunfig.toml` from the current folder. An external tool that is a
+`.js` file needs `node` on PATH.
 
 ### From Source (Node 20+)
 

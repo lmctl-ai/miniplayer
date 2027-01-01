@@ -95,6 +95,9 @@ export async function buildTargets(options = {}) {
     const args = [
       'build',
       '--compile',
+      // Bun would otherwise load these from the folder the program is run in, which may be anyone's repository.
+      '--no-compile-autoload-dotenv',
+      '--no-compile-autoload-bunfig',
       `--target=${target.bunTarget}`,
       ...defines,
       'bin/miniplayer.js',

@@ -97,6 +97,9 @@ List stored sessions for the current working directory.
 `,
 };
 
+const CHAT_OPTIONS = ['-m', '--model', '--session', '--permissions', '--no-tools', '--system', '--system-file', '--context-files',
+  '--no-context-files', '--wrapup', '--no-wrapup'];
+
 const SIGNAL_EXIT = { SIGHUP: 129, SIGINT: 130, SIGTERM: 143 };
 
 export function formatToolTrace({ toolName, input }) {
@@ -390,7 +393,8 @@ async function runCommand(args, io, runtime, preloadedPrompt) {
     for (const [name, handler] of signalHandlers) process.removeListener(name, handler);
   }
   if (options.json) io.stdout.write(`${JSON.stringify({ sessionId: transcript.id, text })}\n`);
-  else io.stdout.write(text);
+  // A terminal gets its prompt on a new line; a pipe or file gets the text alone, as before.
+  else io.stdout.write(io.stdout.isTTY && !text.endsWith('\n') ? `${text}\n` : text);
   if (options.session && !options.json) io.stderr.write(`session: ${transcript.id}\n`);
   if (options.wrapUp) await wrapUp(agent, io);
   return 0;
@@ -664,6 +668,9 @@ export async function execute(args, io, dependencies = {}) {
     io.stdout.write(`miniplayer ${resolveVersionDisplay()}\n`);
     return 0;
   }
+
+  // "miniplayer -m ..." is chat, as the usage says.
+  if (CHAT_OPTIONS.includes(args[0])) return chatCommand(args, io, runtime);
 
   const [command, ...commandArgs] = args;
   if (command === 'chat') return chatCommand(commandArgs, io, runtime);

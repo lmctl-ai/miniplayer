@@ -49,10 +49,11 @@ export function parseToolConfigItem(item) {
 }
 
 // Explicit JavaScript file paths work without shebang execution or a shell on Windows.
-export function toolSpawnSpec(command, args) {
+// The standalone program cannot run a script itself (its own path is miniplayer), so there `node` from PATH does.
+export function toolSpawnSpec(command, args, standalone = typeof __BUILD_VERSION__ !== 'undefined') {
   const isPath = isAbsolute(command) || command.includes('/') || command.includes('\\');
   return isPath && ['.js', '.mjs', '.cjs'].includes(extname(command).toLowerCase())
-    ? { command: process.execPath, args: [command, ...args] }
+    ? { command: standalone ? 'node' : process.execPath, args: [command, ...args] }
     : { command, args };
 }
 

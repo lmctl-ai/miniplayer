@@ -141,6 +141,11 @@ test('cli top-level --version, -v, and version flags exit 0 and print version', 
     assert.ok(io.output().stdout.endsWith('\n'), `flag ${flag} must end with newline`);
   }
 
+  // A chat option without the word chat is chat, as the usage says.
+  const chat = memoryIo();
+  assert.equal(await main(['-m', 'mock/Echo', '--help'], chat), 0);
+  assert.match(chat.output().stdout, /^Usage: miniplayer chat/);
+
   // Unknown flags must exit 1 with clear error on stderr and empty stdout
   for (const unknownFlag of ['--bogus', '--unknown-flag', 'bogus-command']) {
     const io = memoryIo();
