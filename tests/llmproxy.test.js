@@ -12,7 +12,20 @@ import { main } from '../src/index.js';
 import { toModelMessages } from '../src/messages.js';
 import { createModel, generateStep, hasProviderCredential, resolveProviderRoute } from '../src/providers.js';
 import { resolveCallableModel } from '../src/selector.js';
-import { marked, memoryIo, readSessions, routed, tempDir } from './helpers.js';
+import { marked, memoryIo, openaiSse, readSessions, routed, tempDir } from './helpers.js';
+
+function anthropicSse({ id = 'msg-1', model = 'claude-x', text = 'pong', inputTokens = 1, outputTokens = 1 } = {}) {
+  return [
+    `event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { id, type: 'message', role: 'assistant', model, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: inputTokens, output_tokens: 0 } } })}`,
+    `event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } })}`,
+    `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text } })}`,
+    `event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: 0 })}`,
+    `event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: outputTokens } })}`,
+    `event: message_stop\ndata: ${JSON.stringify({ type: 'message_stop' })}`,
+  ].join('\n\n') + '\n\n';
+}
+
+const geminiSse = (...chunks) => chunks.map((chunk) => `data: ${JSON.stringify(chunk)}`).join('\n\n') + '\n\n';
 
 const listed = {
   record_id: 'litellm:claude-x', source: 'litellm', provider: 'anthropic', mode: 'chat', vendor_model_id: 'claude-x',
@@ -142,9 +155,10 @@ test('a proxied request carries the app key and no provider key', async () => {
     let body = '';
     req.on('data', (chunk) => { body += chunk; });
     req.on('end', () => {
-      seen = { url: req.url, headers: JSON.stringify(req.headers), model: JSON.parse(body).model };
-      res.setHeader('content-type', 'application/json');
-      res.end(JSON.stringify({ id: '1', object: 'chat.completion', created: 0, model: 'd', choices: [{ index: 0, message: { role: 'assistant', content: 'pong' }, finish_reason: 'stop' }], usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } }));
+      const parsed = JSON.parse(body);
+      seen = { url: req.url, headers: JSON.stringify(req.headers), model: parsed.model, stream: parsed.stream };
+      res.setHeader('content-type', 'text/event-stream');
+      res.end(openaiSse({ id: '1', model: 'd', content: 'pong', usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } }));
     });
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -154,6 +168,7 @@ test('a proxied request carries the app key and no provider key', async () => {
     assert.equal(text, 'pong');
     assert.equal(seen.url, '/deepseek/v1/chat/completions');
     assert.equal(seen.model, 'd');
+    assert.equal(seen.stream, true);
     assert.match(seen.headers, /Bearer app-key/);
     assert.doesNotMatch(seen.headers, /real-/);
   } finally { server.close(); }
@@ -166,8 +181,8 @@ test('an Anthropic conversation marks its last message for the prompt cache, a s
     req.on('data', (chunk) => { body += chunk; });
     req.on('end', () => {
       bodies.push(JSON.parse(body));
-      res.setHeader('content-type', 'application/json');
-      res.end(JSON.stringify({ id: '1', type: 'message', role: 'assistant', model: 'claude-x', content: [{ type: 'text', text: 'pong' }], stop_reason: 'end_turn', stop_sequence: null, usage: { input_tokens: 1, output_tokens: 1 } }));
+      res.setHeader('content-type', 'text/event-stream');
+      res.end(anthropicSse({ id: '1', model: 'claude-x', text: 'pong', inputTokens: 1, outputTokens: 1 }));
     });
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -208,11 +223,8 @@ test('automatic llmproxy pool advances on HTTP 403, records the winning model, a
         res.end(JSON.stringify({ type: 'error', error: { type: 'permission_error', message: `llmproxy: key may not use ${req.url}` } }));
         return;
       }
-      res.end(JSON.stringify({
-        id: 'msg-1', type: 'message', role: 'assistant', model: 'claude-third',
-        content: [{ type: 'text', text: 'allowed answer' }], stop_reason: 'end_turn', stop_sequence: null,
-        usage: { input_tokens: 3, output_tokens: 2 },
-      }));
+      res.setHeader('content-type', 'text/event-stream');
+      res.end(anthropicSse({ id: 'msg-1', model: 'claude-third', text: 'allowed answer', inputTokens: 3, outputTokens: 2 }));
     });
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -238,7 +250,7 @@ test('automatic llmproxy pool advances on HTTP 403, records the winning model, a
   assert.equal(code, 0, io.output().stderr);
   assert.equal(io.output().stdout, 'allowed answer\n');
   assert.deepEqual(seen.map((item) => item.url), [
-    '/gemini/v1beta/models/gemini-first:generateContent',
+    '/gemini/v1beta/models/gemini-first:streamGenerateContent?alt=sse',
     '/deepseek/v1/chat/completions',
     '/anthropic/v1/messages',
   ]);
@@ -338,11 +350,8 @@ test('an own provider key never touches llmproxy, and a direct route cannot clai
     directAuth = req.headers.authorization ?? '';
     req.resume();
     req.on('end', () => {
-      res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({
-        id: '1', object: 'chat.completion', created: 0, model: 'own',
-        choices: [{ index: 0, message: { role: 'assistant', content: 'direct ok' }, finish_reason: 'stop' }],
-      }));
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.end(openaiSse({ id: '1', model: 'own', content: 'direct ok' }));
     });
   });
   for (const srv of [proxyServer, directServer]) await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
@@ -437,8 +446,8 @@ test('llmproxy/gemini serves text and SSE streaming with x-goog-api-key only', a
   const record = pick('llmproxy/gemini/gemini-x');
 
   const textResult = await generateStep({ record, messages: [{ role: 'user', content: 'ping' }], config: {}, env: proxyEnv });
-  assert.equal(textResult.text, 'pong');
-  assert.equal(seen[0].url, '/gemini/v1beta/models/gemini-x:generateContent');
+  assert.equal(textResult.text, 'hello');
+  assert.equal(seen[0].url, '/gemini/v1beta/models/gemini-x:streamGenerateContent?alt=sse');
   assert.equal(seen[0].headers['x-goog-api-key'], 'app-key');
   assert.doesNotMatch(JSON.stringify(seen[0].headers), /real-/);
 
@@ -469,9 +478,9 @@ test('llmproxy/gemini replays thinking signatures across multi-step tools, reads
     req.on('data', (chunk) => { body += chunk; });
     req.on('end', () => {
       requests.push({ url: req.url, headers: req.headers, body: JSON.parse(body) });
-      res.writeHead(200, { 'content-type': 'application/json' });
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
       if (requests.length === 1) {
-        res.end(JSON.stringify({
+        res.end(geminiSse({
           candidates: [{
             content: {
               role: 'model',
@@ -485,7 +494,7 @@ test('llmproxy/gemini replays thinking signatures across multi-step tools, reads
           usageMetadata: { promptTokenCount: 1000, cachedContentTokenCount: 0, candidatesTokenCount: 20, thoughtsTokenCount: 30, totalTokenCount: 1050 },
         }));
       } else if (requests.length === 2) {
-        res.end(JSON.stringify({
+        res.end(geminiSse({
           candidates: [{
             content: {
               role: 'model',
@@ -498,7 +507,7 @@ test('llmproxy/gemini replays thinking signatures across multi-step tools, reads
           usageMetadata: { promptTokenCount: 2000, cachedContentTokenCount: 800, candidatesTokenCount: 15, thoughtsTokenCount: 25, totalTokenCount: 2040 },
         }));
       } else {
-        res.end(JSON.stringify({
+        res.end(geminiSse({
           candidates: [{
             content: { role: 'model', parts: [{ text: 'red', thoughtSignature: 'sig-text-3' }] },
             finishReason: 'STOP',
@@ -533,7 +542,7 @@ test('llmproxy/gemini replays thinking signatures across multi-step tools, reads
   assert.equal(readFileSync(colorOut, 'utf8'), 'red\n');
   assert.equal(requests.length, 3);
   for (const request of requests) {
-    assert.equal(request.url, '/gemini/v1beta/models/gemini-vision:generateContent');
+    assert.equal(request.url, '/gemini/v1beta/models/gemini-vision:streamGenerateContent?alt=sse');
     assert.equal(request.headers['x-goog-api-key'], 'proxy-secret-key');
     assert.doesNotMatch(JSON.stringify(request.headers), /own-google-key/);
   }
@@ -593,7 +602,8 @@ test('llmproxy/gemini handles Gemini-shaped 402, 403 and 429 errors like the oth
         res.end(JSON.stringify({ error: { code: 429, status: 'RESOURCE_EXHAUSTED', message: 'Rate limit reached. Please try again in 2s.' } }));
         return;
       }
-      res.end(JSON.stringify({
+      res.setHeader('content-type', 'text/event-stream');
+      res.end(geminiSse({
         candidates: [{ content: { role: 'model', parts: [{ text: 'recovered' }] }, finishReason: 'STOP' }],
         usageMetadata: { promptTokenCount: 5, candidatesTokenCount: 2, totalTokenCount: 7 },
       }));
@@ -609,7 +619,7 @@ test('llmproxy/gemini handles Gemini-shaped 402, 403 and 429 errors like the oth
   const catalog402 = [pricedDefault('gemini/budget-out', 0.5, 1), pricedDefault('gemini/never-tried', 1, 2)];
   assert.equal(await main(['run', 'hi'], io402, { env: proxyEnv, loadConfig: async () => ({}), loadCatalog: async () => catalog402 }), 1);
   assert.equal(io402.output().stderr, 'model: llmproxy/gemini/budget-out\nerror: llmproxy: demo budget used up for [redacted]\n');
-  assert.deepEqual(seen, ['/gemini/v1beta/models/budget-out:generateContent']);
+  assert.deepEqual(seen, ['/gemini/v1beta/models/budget-out:streamGenerateContent?alt=sse']);
 
   // Explicit -m stops on 403 and shows the proxy's message.
   const ioExplicit403 = memoryIo();

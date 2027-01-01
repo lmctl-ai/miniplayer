@@ -17,6 +17,7 @@ import { createOpenAI } from '@ai-sdk/openai';
 
 import { createModel, knownProviderRoutes, resolveProviderRoute } from '../src/providers.js';
 import { resolveCallableModel } from '../src/selector.js';
+import { openaiSse } from './helpers.js';
 
 const bin = fileURLToPath(new URL('../bin/miniplayer.js', import.meta.url));
 const fixturePath = fileURLToPath(new URL('./fixtures/catalog-routes.json', import.meta.url));
@@ -162,12 +163,8 @@ async function localEndpoint(t) {
     let body = '';
     for await (const chunk of req) body += chunk;
     requests.push({ url: req.url, authorization: req.headers.authorization, body: JSON.parse(body) });
-    res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({
-      id: 'r', object: 'chat.completion', created: 1, model: 'm',
-      choices: [{ index: 0, message: { role: 'assistant', content: 'routed reply' }, finish_reason: 'stop' }],
-      usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
-    }));
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.end(openaiSse({ id: 'r', model: 'm', content: 'routed reply', usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } }));
   });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
@@ -209,6 +206,8 @@ test('zero config: export the key and run a routed id or a brand-new model of th
     assert.equal(requests[0].url, '/v1/chat/completions');
     assert.equal(requests[0].authorization, 'Bearer sk-test-123');
     assert.equal(requests[0].body.model, wire);
+    assert.equal(requests[0].body.stream, true);
+    assert.deepEqual(requests[0].body.stream_options, { include_usage: true });
   }
   // Keyless ollama through OLLAMA_HOST: no Authorization needed.
   requests.length = 0;

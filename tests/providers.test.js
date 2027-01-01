@@ -4,7 +4,7 @@ import { once } from 'node:events';
 import { createServer } from 'node:http';
 import test from 'node:test';
 
-import { marked, memoryIo, routed, tempDir } from './helpers.js';
+import { marked, memoryIo, openaiSse, routed, tempDir } from './helpers.js';
 import { main } from '../src/index.js';
 import { createFetch, createModel, generateStep, hasProviderCredential, parseRateLimitError, tryAgainMs } from '../src/providers.js';
 
@@ -52,38 +52,163 @@ test('a model step has no default total timeout, and honors an explicit MINIPLAY
   assert.equal(result.text, 'ok');
 });
 
-test('a dead connection with no first byte fails with UND_ERR_HEADERS_TIMEOUT and fails over in automatic pool, while slow bodies finish', async (t) => {
-  const slowBodyServer = createServer((_req, res) => {
-    res.writeHead(200, { 'content-type': 'text/plain' });
-    res.flushHeaders();
-    setTimeout(() => res.end('slow-body-ok'), 1150);
-  });
-  const hungServer = createServer(() => { /* never sends headers */ });
-  const goodServer = createServer((req, res) => {
+test('providers that send nothing while thinking are never cut off, and SSE keep-alives keep a stream alive', async (t) => {
+  // 1. Silent before headers (thinking before first byte), 2. Headers sent then silent before first chunk, 3. SSE keep-alives.
+  const silentBeforeHeaders = createServer((req, res) => {
     req.resume();
     req.on('end', () => {
-      res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({
-        id: 'ok', model: 'fallback', choices: [{ index: 0, message: { role: 'assistant', content: 'from-fallback' }, finish_reason: 'stop' }],
-      }));
+      setTimeout(() => {
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.end(openaiSse({ id: 'think-1', model: 'm', content: 'thought-before-headers' }));
+      }, 150);
     });
   });
-  for (const srv of [slowBodyServer, hungServer, goodServer]) {
+  const silentBeforeFirstChunk = createServer((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.flushHeaders();
+      setTimeout(() => {
+        res.end(openaiSse({ id: 'think-2', model: 'm', content: 'thought-after-headers' }));
+      }, 150);
+    });
+  });
+  const keepAliveServer = createServer((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.write(`data: ${JSON.stringify({ id: 'ka', object: 'chat.completion.chunk', created: 1, model: 'm', choices: [{ index: 0, delta: { role: 'assistant', content: 'alive-' }, finish_reason: null }] })}\n\n`);
+      let pings = 0;
+      const timer = setInterval(() => {
+        pings += 1;
+        if (pings < 6) {
+          res.write(': keep-alive\n\n');
+        } else {
+          clearInterval(timer);
+          res.write(`data: ${JSON.stringify({ id: 'ka', object: 'chat.completion.chunk', created: 1, model: 'm', choices: [{ index: 0, delta: { content: 'ok' }, finish_reason: 'stop' }], usage: { prompt_tokens: 7, completion_tokens: 3, total_tokens: 10 } })}\n\n`);
+          res.end('data: [DONE]\n\n');
+        }
+      }, 60);
+      res.on('close', () => clearInterval(timer));
+    });
+  });
+  for (const srv of [silentBeforeHeaders, silentBeforeFirstChunk, keepAliveServer]) {
     srv.listen(0, '127.0.0.1');
     await once(srv, 'listening');
     t.after(() => { srv.closeAllConnections(); return new Promise((resolve) => srv.close(resolve)); });
   }
 
-  // Generous first-byte limit (1s) so slow Windows runners easily receive flushed headers, while the 1.15s body still finishes.
-  const slowFetch = createFetch({ firstByteTimeoutMs: 1000 });
-  const res = await slowFetch(`http://127.0.0.1:${slowBodyServer.address().port}/`);
-  assert.equal(await res.text(), 'slow-body-ok');
+  for (const [srv, expected, idleMs] of [
+    [silentBeforeHeaders, 'thought-before-headers', 60],
+    [silentBeforeFirstChunk, 'thought-after-headers', 60],
+    [keepAliveServer, 'alive-ok', 250],
+  ]) {
+    const result = await generateStep({
+      record: routed('ollama/m'),
+      config: { provider: { ollama: { baseURL: `http://127.0.0.1:${srv.address().port}/v1` } } },
+      messages: [{ role: 'user', content: 'hi' }],
+      streamIdleTimeoutMs: idleMs,
+    });
+    assert.equal(result.text, expected);
+  }
+});
 
-  // Short limit only against the server that never sends headers.
-  await assert.rejects(
-    createFetch({ firstByteTimeoutMs: 50 })(`http://127.0.0.1:${hungServer.address().port}/`),
-    (error) => error.code === 'UND_ERR_HEADERS_TIMEOUT' && /No response received/.test(error.message),
-  );
+test('a stream that goes silent after bytes start fails without retry or failover, and leaves the session usable', async (t) => {
+  let primaryHits = 0;
+  let fallbackHits = 0;
+  const silentStreamServer = createServer((req, res) => {
+    primaryHits += 1;
+    req.resume();
+    req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      if (primaryHits === 1 || primaryHits === 2) {
+        // Send one chunk so the model has begun answering, then go silent forever.
+        res.write(`data: ${JSON.stringify({ id: 'dead', object: 'chat.completion.chunk', created: 1, model: 'fixture/primary', choices: [{ index: 0, delta: { role: 'assistant', content: 'partial' }, finish_reason: null }] })}\n\n`);
+        return;
+      }
+      res.end(openaiSse({ id: 'ok', model: 'fixture/primary', content: 'recovered-next-turn' }));
+    });
+  });
+  const fallbackServer = createServer((req, res) => {
+    fallbackHits += 1;
+    req.resume();
+    req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.end(openaiSse({ id: 'fb', model: 'fixture-fallback', content: 'should-not-be-called' }));
+    });
+  });
+  for (const srv of [silentStreamServer, fallbackServer]) {
+    srv.listen(0, '127.0.0.1');
+    await once(srv, 'listening');
+    t.after(() => { srv.closeAllConnections(); return new Promise((resolve) => srv.close(resolve)); });
+  }
+
+  const fallback = marked(routed('deepseek/fixture-fallback', { pricing: { input_per_1m_tokens: 2, output_per_1m_tokens: 2 } }));
+  const config = {
+    contextFiles: false,
+    provider: {
+      openrouter: { baseURL: `http://127.0.0.1:${silentStreamServer.address().port}/v1` },
+      deepseek: { baseURL: `http://127.0.0.1:${fallbackServer.address().port}/v1` },
+    },
+  };
+
+  // Automatic pool: once the primary stream has started answering, going silent must NOT send a second paid request.
+  const runIo = memoryIo();
+  const runCode = await main(['run', 'hello'], runIo, {
+    env: retryEnv,
+    loadConfig: async () => config,
+    loadCatalog: async () => [fallback, retryRecord],
+    generate: (options) => generateStep({ ...options, streamIdleTimeoutMs: 60 }),
+  });
+  assert.equal(runCode, 1);
+  assert.equal(primaryHits, 1);
+  assert.equal(fallbackHits, 0);
+  assert.match(runIo.output().stderr, /Stream went silent for 60ms/);
+
+  // Chat session: a silent stream fails that turn cleanly and the next turn in the same session succeeds.
+  const home = tempDir(t);
+  const chatIo1 = memoryIo('first turn\n');
+  const chatCode1 = await main(['chat', '-m', retryRecord.miniplayer.id], chatIo1, {
+    env: { ...retryEnv, MINIPLAYER_HOME: home },
+    loadConfig: async () => config,
+    loadCatalog: async () => [retryRecord],
+    generate: (options) => generateStep({ ...options, streamIdleTimeoutMs: 60 }),
+  });
+  assert.equal(chatCode1, 1);
+  assert.equal(primaryHits, 2);
+  const sessionMatch = chatIo1.output().stderr.match(/^session: (\S+)$/m);
+  assert.ok(sessionMatch, chatIo1.output().stderr);
+
+  const chatIo2 = memoryIo('second turn\n');
+  const chatCode2 = await main(['chat', '--session', sessionMatch[1]], chatIo2, {
+    env: { ...retryEnv, MINIPLAYER_HOME: home },
+    loadConfig: async () => config,
+    loadCatalog: async () => [retryRecord],
+    generate: (options) => generateStep({ ...options, streamIdleTimeoutMs: 5000 }),
+  });
+  assert.equal(chatCode2, 0, chatIo2.output().stderr);
+  assert.equal(chatIo2.output().stdout, 'recovered-next-turn\n');
+  assert.equal(primaryHits, 3);
+});
+
+test('a connection failure fails over in the automatic pool to the next model', async (t) => {
+  // Bind and immediately close a port so connecting to it refuses immediately.
+  const closed = createServer();
+  closed.listen(0, '127.0.0.1');
+  await once(closed, 'listening');
+  const deadPort = closed.address().port;
+  await new Promise((resolve) => closed.close(resolve));
+
+  const goodServer = createServer((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.end(openaiSse({ id: 'ok', model: 'fallback', content: 'from-fallback' }));
+    });
+  });
+  goodServer.listen(0, '127.0.0.1');
+  await once(goodServer, 'listening');
+  t.after(() => { goodServer.closeAllConnections(); return new Promise((resolve) => goodServer.close(resolve)); });
 
   const fallback = marked(routed('deepseek/fixture-fallback', { pricing: { input_per_1m_tokens: 2, output_per_1m_tokens: 2 } }));
   const io = memoryIo();
@@ -91,15 +216,11 @@ test('a dead connection with no first byte fails with UND_ERR_HEADERS_TIMEOUT an
     env: retryEnv,
     loadConfig: async () => ({
       provider: {
-        openrouter: { baseURL: `http://127.0.0.1:${hungServer.address().port}/v1` },
+        openrouter: { baseURL: `http://127.0.0.1:${deadPort}/v1` },
         deepseek: { baseURL: `http://127.0.0.1:${goodServer.address().port}/v1` },
       },
     }),
     loadCatalog: async () => [fallback, retryRecord],
-    generate: (options) => generateStep({
-      ...options,
-      firstByteTimeoutMs: options.record.miniplayer.id === retryRecord.miniplayer.id ? 50 : 5000,
-    }),
   });
   assert.equal(code, 0, io.output().stderr);
   assert.equal(io.output().stdout, 'from-fallback');
@@ -133,10 +254,13 @@ async function retryServer(t, reply) {
     const { status = 200, after, drop, hold, message = 'provider busy' } = reply(requests.length);
     if (drop) return req.socket.destroy();
     if (hold) return;
+    if (status === 200) {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.end(openaiSse({ id: 'fixture', model: requests.at(-1), content: 'ok' }));
+      return;
+    }
     res.writeHead(status, { 'content-type': 'application/json', ...(after === undefined ? {} : { 'Retry-After': after }) });
-    res.end(JSON.stringify(status === 200 ? {
-      id: 'fixture', model: requests.at(-1), choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
-    } : { error: { message } }));
+    res.end(JSON.stringify({ error: { message } }));
   });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
@@ -256,7 +380,7 @@ test('a redirect fails instead of taking the key to another host', async (t) => 
     const record = routed(id);
     const config = { provider: { [record.miniplayer.provider]: { baseURL: `http://127.0.0.1:${api.address().port}/v1` } } };
     const model = createModel(record, config, { [record.miniplayer.key_env]: 'k' });
-    await assert.rejects(model.doGenerate({ prompt: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }] }));
+    await assert.rejects(model.doStream({ prompt: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }] }));
   }
   assert.equal(reached, 0);
 });

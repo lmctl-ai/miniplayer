@@ -1,9 +1,13 @@
+import http from 'node:http';
+import https from 'node:https';
+import { Readable, Transform } from 'node:stream';
 import { setTimeout as sleep } from 'node:timers/promises';
+import zlib from 'node:zlib';
 import { createAnthropic } from '@ai-sdk/anthropic';
 import { createGoogleGenerativeAI } from '@ai-sdk/google';
 import { createOpenAI } from '@ai-sdk/openai';
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
-import { generateText, jsonSchema, tool } from 'ai';
+import { jsonSchema, streamText, tool } from 'ai';
 
 import { MiniplayerError } from './errors.js';
 import { resolveRequestTimeoutMs } from './config.js';
@@ -182,57 +186,210 @@ export function hasProviderCredential(record, config = {}, env = process.env) {
   return route.requiresApiKey === false || Boolean(route.apiKey);
 }
 
-/** Dead-connection guard: wait up to 5 minutes for response headers (first byte); no total limit once headers arrive. */
-export const FIRST_BYTE_TIMEOUT_MS = 300_000;
+/** TCP/TLS connect timeout: dead connection fails over to the next pool model. */
+export const CONNECT_TIMEOUT_MS = 30_000;
+/** Silence limit once an SSE stream has begun sending bytes (reset on every raw byte, including keep-alives). */
+export const STREAM_IDLE_TIMEOUT_MS = 600_000;
 
-function anySignal(signals) {
-  if (typeof AbortSignal.any === 'function') return AbortSignal.any(signals);
-  const combined = new AbortController();
-  for (const s of signals) {
-    if (s.aborted) { combined.abort(s.reason); return combined.signal; }
-    s.addEventListener('abort', () => combined.abort(s.reason), { once: true });
-  }
-  return combined.signal;
+async function readBodyBytes(body) {
+  if (body == null) return null;
+  if (typeof body === 'string') return Buffer.from(body);
+  if (Buffer.isBuffer(body)) return body;
+  if (ArrayBuffer.isView(body)) return Buffer.from(body.buffer, body.byteOffset, body.byteLength);
+  if (body instanceof ArrayBuffer) return Buffer.from(body);
+  const chunks = [];
+  for await (const chunk of body) chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : Buffer.from(chunk));
+  return Buffer.concat(chunks);
 }
 
-/** An API that redirects would take the key along to another host, so a redirect is an error. */
-export function createFetch({ fetchImpl = globalThis.fetch, firstByteTimeoutMs = FIRST_BYTE_TIMEOUT_MS } = {}) {
+/**
+ * Streaming HTTP/HTTPS fetch over node:http(s), bypassing undici/Bun fixed 300s/360s headers and body timeouts.
+ * Refuses redirects so API keys are never forwarded to another host. Pre-headers and pre-first-body-byte thinking
+ * have no timeout; once an SSE stream begins delivering bytes, prolonged silence aborts with STREAM_IDLE_TIMEOUT.
+ */
+export function createFetch({
+  connectTimeoutMs = CONNECT_TIMEOUT_MS,
+  streamIdleTimeoutMs = STREAM_IDLE_TIMEOUT_MS,
+} = {}) {
   return async (input, init = {}) => {
-    if (!(firstByteTimeoutMs > 0)) return fetchImpl(input, { ...init, redirect: 'error' });
-    const firstByte = new AbortController();
-    const outer = init.signal;
-    const signal = outer ? anySignal([outer, firstByte.signal]) : firstByte.signal;
-    const timer = setTimeout(() => {
-      const wait = firstByteTimeoutMs >= 1000 ? `${Math.round(firstByteTimeoutMs / 1000)}s` : `${firstByteTimeoutMs}ms`;
-      const error = new Error(`No response received from provider within ${wait}`);
-      error.code = 'UND_ERR_HEADERS_TIMEOUT';
-      firstByte.abort(error);
-    }, firstByteTimeoutMs);
-    timer.unref?.();
-    try {
-      return await fetchImpl(input, { ...init, redirect: 'error', signal });
-    } catch (error) {
-      if (firstByte.signal.aborted && !outer?.aborted) throw firstByte.signal.reason;
-      throw error;
-    } finally {
-      clearTimeout(timer);
+    const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
+    const isHttps = url.protocol === 'https:';
+    if (!isHttps && url.protocol !== 'http:') throw new TypeError(`Unsupported protocol: ${url.protocol}`);
+    const mod = isHttps ? https : http;
+    const isRequest = typeof input === 'object' && input !== null && !(input instanceof URL);
+    const method = init.method ?? (isRequest ? input.method : undefined) ?? 'GET';
+    const signal = init.signal ?? (isRequest ? input.signal : undefined);
+    if (signal?.aborted) throw signal.reason ?? new DOMException('The operation was aborted', 'AbortError');
+
+    const headers = {};
+    const rawHeaders = init.headers ?? (isRequest ? input.headers : undefined);
+    if (rawHeaders) {
+      for (const [key, value] of new Headers(rawHeaders)) headers[key] = value;
     }
+    const body = await readBodyBytes(init.body ?? (isRequest ? input.body : undefined));
+    if (signal?.aborted) throw signal.reason ?? new DOMException('The operation was aborted', 'AbortError');
+    if (body !== null && !Object.keys(headers).some((k) => k.toLowerCase() === 'content-length')) {
+      headers['content-length'] = String(body.length);
+    }
+
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const streams = [];
+      let connectTimer = null;
+      let idleTimer = null;
+
+      const clearConnect = () => { if (connectTimer) clearTimeout(connectTimer); connectTimer = null; };
+      const clearIdle = () => { if (idleTimer) clearTimeout(idleTimer); idleTimer = null; };
+      const cleanup = () => {
+        clearConnect();
+        clearIdle();
+        signal?.removeEventListener('abort', onAbort);
+      };
+      const destroyStreams = (err) => {
+        for (let i = streams.length - 1; i >= 0; i -= 1) {
+          if (!streams[i].destroyed) streams[i].destroy(err);
+        }
+      };
+      const fail = (error) => {
+        cleanup();
+        if (!settled) { settled = true; reject(error); }
+      };
+      const onAbort = () => {
+        const reason = signal.reason ?? new DOMException('The operation was aborted', 'AbortError');
+        cleanup();
+        destroyStreams(reason);
+        req.destroy(reason);
+        if (!settled) { settled = true; reject(reason); }
+      };
+
+      const req = mod.request(url, { method, headers, timeout: 0 }, (res) => {
+        clearConnect();
+        streams.push(res);
+        const status = res.statusCode ?? 200;
+        if (status >= 300 && status < 400 && res.headers.location) {
+          res.destroy();
+          fail(new TypeError('Redirect is not allowed'));
+          return;
+        }
+
+        const resHeaders = new Headers();
+        for (const [key, value] of Object.entries(res.headers)) {
+          if (Array.isArray(value)) for (const item of value) resHeaders.append(key, item);
+          else if (value !== undefined) resHeaders.set(key, value);
+        }
+
+        const isStream = String(res.headers['content-type'] ?? '').toLowerCase().includes('text/event-stream');
+        const armIdle = () => {
+          if (!isStream || !(streamIdleTimeoutMs > 0)) return;
+          clearIdle();
+          idleTimer = setTimeout(() => {
+            const wait = streamIdleTimeoutMs >= 1000 ? `${Math.round(streamIdleTimeoutMs / 1000)}s` : `${streamIdleTimeoutMs}ms`;
+            const err = new Error(`Stream went silent for ${wait}`);
+            err.code = 'STREAM_IDLE_TIMEOUT';
+            cleanup();
+            destroyStreams(err);
+          }, streamIdleTimeoutMs);
+          idleTimer.unref?.();
+        };
+
+        res.once('end', cleanup);
+        res.once('close', cleanup);
+
+        const noBody = method === 'HEAD' || status === 204 || status === 205 || status === 304;
+        if (noBody) {
+          res.resume();
+          cleanup();
+          settled = true;
+          resolve(new Response(null, { status, statusText: res.statusMessage ?? '', headers: resHeaders }));
+          return;
+        }
+
+        let bodyStream = res;
+        if (isStream && streamIdleTimeoutMs > 0) {
+          // Reset idle timer on every raw wire byte (including SSE keep-alive comments), only after bytes start arriving.
+          const meter = new Transform({
+            transform(chunk, _encoding, callback) {
+              if (chunk.length > 0) armIdle();
+              callback(null, chunk);
+            },
+          });
+          bodyStream = bodyStream.pipe(meter);
+          streams.push(meter);
+        }
+
+        const encoding = String(res.headers['content-encoding'] ?? '').toLowerCase().trim();
+        let decoder = null;
+        if (encoding === 'gzip' || encoding === 'x-gzip') decoder = zlib.createGunzip();
+        else if (encoding === 'deflate') decoder = zlib.createInflate();
+        else if (encoding === 'br') decoder = zlib.createBrotliDecompress();
+        if (decoder) {
+          bodyStream = bodyStream.pipe(decoder);
+          streams.push(decoder);
+          resHeaders.delete('content-encoding');
+          resHeaders.delete('content-length');
+        }
+
+        for (let i = 0; i < streams.length - 1; i += 1) {
+          streams[i].on('error', (err) => {
+            cleanup();
+            destroyStreams(err);
+          });
+        }
+        bodyStream.once('end', cleanup);
+        bodyStream.once('close', () => {
+          cleanup();
+          if (!res.destroyed && !res.readableEnded) {
+            res.destroy();
+            req.destroy();
+          }
+        });
+
+        const webBody = Readable.toWeb(bodyStream);
+        settled = true;
+        resolve(new Response(webBody, { status, statusText: res.statusMessage ?? '', headers: resHeaders }));
+      });
+
+      if (connectTimeoutMs > 0) {
+        connectTimer = setTimeout(() => {
+          const err = new Error('Connection timed out');
+          err.code = 'UND_ERR_CONNECT_TIMEOUT';
+          req.destroy(err);
+        }, connectTimeoutMs);
+        connectTimer.unref?.();
+      }
+
+      req.on('socket', (socket) => {
+        const connected = () => {
+          clearConnect();
+          socket.setKeepAlive?.(true, 30_000);
+        };
+        const event = isHttps ? 'secureConnect' : 'connect';
+        if (!socket.connecting && (!isHttps || socket._secureEstablished !== false)) connected();
+        else socket.once(event, connected);
+      });
+
+      req.on('error', fail);
+      signal?.addEventListener('abort', onAbort, { once: true });
+      if (body !== null) req.end(body);
+      else req.end();
+    });
   };
 }
 
-export function createModel(record, config = {}, env = process.env, { fetch: fetchImpl, firstByteTimeoutMs } = {}) {
+export function createModel(record, config = {}, env = process.env, { fetch: fetchImpl, connectTimeoutMs, streamIdleTimeoutMs } = {}) {
   const route = resolveProviderRoute(record, config, env);
   if (route.requiresApiKey !== false && !route.apiKey) {
     // The env var to export, never a key value; the config key is a discouraged fallback.
     throw new MiniplayerError(`Missing API key for ${route.name}: export ${route.envKey}=... (or set provider.${route.name}.apiKey in the config; discouraged)`);
   }
-  const fetch = createFetch({ fetchImpl, firstByteTimeoutMs });
+  const fetch = fetchImpl ?? createFetch({ connectTimeoutMs, streamIdleTimeoutMs });
 
   if (route.kind === 'openai-compatible') {
     const provider = createOpenAICompatible({
       name: route.name,
       baseURL: route.baseURL,
       fetch,
+      includeUsage: true,
       ...(route.apiKey ? { apiKey: route.apiKey } : {}),
     });
     return provider(route.modelId);
@@ -374,18 +531,53 @@ async function requestWithBackoff(request, {
   }
 }
 
+function unwrapStreamError(error) {
+  if (error?.cause instanceof Error
+    && (error.cause.code === 'STREAM_IDLE_TIMEOUT' || error.message === 'Failed to process successful response')) {
+    return error.cause;
+  }
+  return error;
+}
+
+async function collectStream(options, callStreamText = streamText) {
+  let streamError;
+  const result = callStreamText({
+    ...options,
+    onError: ({ error }) => { streamError ??= error; },
+  });
+  try {
+    for await (const part of result.fullStream) {
+      if (part.type === 'error') streamError ??= part.error;
+    }
+    if (streamError) throw unwrapStreamError(streamError);
+    const [content, text, toolCalls, finishReason, usage, providerMetadata, response] = await Promise.all([
+      result.content,
+      result.text,
+      result.toolCalls,
+      result.finishReason,
+      result.usage,
+      result.providerMetadata,
+      result.response,
+    ]);
+    return { content, text, toolCalls, finishReason, usage, providerMetadata, response };
+  } catch (error) {
+    throw unwrapStreamError(streamError ?? error);
+  }
+}
+
 /**
- * One model step. Returns the AI SDK result, or a value of the same shape from a mock. `tools` are definitions
- * without a way to run them: the agent loop validates and executes every call itself.
+ * One model step. Streams on the wire on every route and returns one complete step result (or a value of the same
+ * shape from a mock). `tools` are definitions without a way to run them: the agent loop validates and executes every
+ * call itself.
  */
 export async function generateStep({
-  record, config, env = process.env, prompt, messages, system, tools = [], signal, timeoutMs, firstByteTimeoutMs,
-  failoverOnRateLimit = false, onRetry, estimatedTokens, generateText: callGenerateText = generateText,
+  record, config, env = process.env, prompt, messages, system, tools = [], signal, timeoutMs,
+  connectTimeoutMs, streamIdleTimeoutMs, failoverOnRateLimit = false, onRetry, estimatedTokens,
+  generateText: callGenerateText, streamText: callStreamText = streamText,
   retryClock = { now: Date.now, wait: sleep },
 }) {
   if (isMockRecord(record)) return generateMock({ record, prompt, messages, system, signal });
   const deadline = timeoutMs ?? resolveRequestTimeoutMs(config, env);
-  const firstByte = firstByteTimeoutMs ?? (deadline > 0 ? Math.max(FIRST_BYTE_TIMEOUT_MS, deadline) : FIRST_BYTE_TIMEOUT_MS);
   const deadlineSignal = deadline > 0 ? AbortSignal.timeout(deadline) : undefined;
   const signals = [signal, deadlineSignal].filter(Boolean);
   const controller = new AbortController();
@@ -398,7 +590,7 @@ export async function generateStep({
   try {
     controller.signal.throwIfAborted();
     const options = {
-      model: createModel(record, config, env, { firstByteTimeoutMs: firstByte }),
+      model: createModel(record, config, env, { connectTimeoutMs, streamIdleTimeoutMs }),
       // The SDK also retries ambiguous transport failures. Only retry explicit overload responses here.
       maxRetries: 0,
       messages: record.miniplayer.sdk === 'anthropic' ? markForCache(messages, tools) : messages,
@@ -410,7 +602,10 @@ export async function generateStep({
       ...(record.miniplayer.sdk === 'anthropic' && record.context_window?.output_tokens ? { maxOutputTokens: record.context_window.output_tokens } : {}),
       abortSignal: controller.signal,
     };
-    const result = await requestWithBackoff(() => callGenerateText(options), {
+    const execute = callGenerateText
+      ? () => callGenerateText(options)
+      : () => collectStream(options, callStreamText);
+    const result = await requestWithBackoff(execute, {
       signal: controller.signal, deadlineSignal, failoverOnRateLimit, retryClock, onRetry, estimatedTokens,
     });
     // Explicit cancellation is never a successful result, even if a backend ignored it.
