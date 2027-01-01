@@ -9,7 +9,7 @@ themselves. `chat` and `acp` are a coding agent with four built-in tools, stored
 ```repo-map
 repo: lmctl-ai/miniplayer
 depends_on: lmctlhq/lmprice
-publishes_to: npm:@lmctl-ai/miniplayer
+publishes_to: url:https://github.com/lmctl-ai/miniplayer/releases
 dependents: lmctl-ai/lminstall
 ```
 

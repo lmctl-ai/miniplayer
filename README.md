@@ -23,14 +23,20 @@ Any model of any provider in the catalog is selected by one id, `<provider>/<mod
 
 ## Install
 
-### Standalone Executable (Bun binary)
+### With `lmctl`
+
+```sh
+lmctl install miniplayer
+```
+
+### Standalone Executable (GitHub Releases)
 
 Standalone executables with zero Node or dependency requirements are published on [GitHub Releases](https://github.com/lmctl-ai/miniplayer/releases) for Linux (`x64`, `arm64`), macOS (`arm64`, `x64`), and Windows (`x64`):
 
 ```sh
-# Download binary and checksums for your platform
-curl -LO https://github.com/lmctl-ai/miniplayer/releases/download/<tag>/miniplayer-linux-x64
-curl -LO https://github.com/lmctl-ai/miniplayer/releases/download/<tag>/SHA256SUMS
+# Download the latest binary and checksums for your platform
+curl -LO https://github.com/lmctl-ai/miniplayer/releases/latest/download/miniplayer-linux-x64
+curl -LO https://github.com/lmctl-ai/miniplayer/releases/latest/download/SHA256SUMS
 
 # Verify checksum
 sha256sum --check --ignore-missing SHA256SUMS
