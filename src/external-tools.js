@@ -70,6 +70,8 @@ export function signalGroup(child, sig) {
   }
 }
 
+const IDLE_AFTER_EXIT_MS = 100;
+
 export function executeExternalTool({
   command,
   args = [],
@@ -89,7 +91,10 @@ export function executeExternalTool({
   return new Promise((resolvePromise, rejectPromise) => {
     let child;
     let aborted = false;
+    let settled = false;
+    let exited = null;
     let killTimer;
+    let idleTimer;
     let stdoutTruncated = false;
     let stderrTruncated = false;
     let stdoutBytes = 0;
@@ -97,9 +102,12 @@ export function executeExternalTool({
     const stdoutChunks = [];
     const stderrChunks = [];
 
+    const onProcessExit = () => { if (child) signalGroup(child, 'SIGKILL'); };
     const cleanup = () => {
       signal?.removeEventListener('abort', onAbort);
+      process.removeListener('exit', onProcessExit);
       if (killTimer) clearTimeout(killTimer);
+      if (idleTimer) clearTimeout(idleTimer);
     };
 
     const onAbort = () => {
@@ -108,6 +116,39 @@ export function executeExternalTool({
       signalGroup(child, 'SIGTERM');
       killTimer = setTimeout(() => signalGroup(child, 'SIGKILL'), 250);
       killTimer.unref?.();
+    };
+
+    const finish = (exitCode, exitSignal) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      child?.stdout?.destroy();
+      child?.stderr?.destroy();
+      const stdout = Buffer.concat(stdoutChunks).toString('utf8');
+      const stderr = Buffer.concat(stderrChunks).toString('utf8');
+      if (signal?.aborted || aborted) {
+        const partial = [stdout.trimEnd(), stderr.trimEnd()].filter(Boolean).join('\n');
+        const err = new Error(partial ? `${partial}\n\nThe tool operation was aborted` : 'The tool operation was aborted');
+        err.name = 'AbortError';
+        err.stdout = stdout;
+        err.stderr = stderr;
+        err.truncated = stdoutTruncated || stderrTruncated;
+        return rejectPromise(err);
+      }
+
+      const code = exitCode !== null && exitCode !== undefined ? exitCode : (exitSignal ? null : 0);
+      resolvePromise({
+        exit_code: code,
+        stdout,
+        stderr,
+        truncated: stdoutTruncated || stderrTruncated,
+      });
+    };
+
+    const rearmIdle = () => {
+      if (!exited) return;
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => finish(exited.code, exited.signal), IDLE_AFTER_EXIT_MS);
     };
 
     try {
@@ -131,6 +172,7 @@ export function executeExternalTool({
       return resolvePromise(result);
     }
 
+    process.once('exit', onProcessExit);
     if (signal?.aborted) {
       onAbort();
     } else {
@@ -149,12 +191,14 @@ export function executeExternalTool({
       const remaining = MAX_STDOUT_BYTES - stdoutBytes;
       if (remaining <= 0) {
         stdoutTruncated = true;
+        rearmIdle();
         return;
       }
       const kept = bytes.subarray(0, remaining);
       stdoutChunks.push(kept);
       stdoutBytes += kept.length;
       if (kept.length < bytes.length) stdoutTruncated = true;
+      rearmIdle();
     });
 
     child.stderr.on('data', chunk => {
@@ -162,15 +206,19 @@ export function executeExternalTool({
       const remaining = MAX_STDERR_BYTES - stderrBytes;
       if (remaining <= 0) {
         stderrTruncated = true;
+        rearmIdle();
         return;
       }
       const kept = bytes.subarray(0, remaining);
       stderrChunks.push(kept);
       stderrBytes += kept.length;
       if (kept.length < bytes.length) stderrTruncated = true;
+      rearmIdle();
     });
 
     child.once('error', error => {
+      if (settled) return;
+      settled = true;
       cleanup();
       // Spawn failure (ENOENT) is a normal tool error result, not a crash.
       const result = {
@@ -182,22 +230,13 @@ export function executeExternalTool({
       resolvePromise(result);
     });
 
+    child.once('exit', (code, exitSignal) => {
+      exited = { code, signal: exitSignal };
+      rearmIdle();
+    });
+
     child.once('close', (exitCode, exitSignal) => {
-      cleanup();
-      if (signal?.aborted || aborted) {
-        const err = new Error('The tool operation was aborted');
-        err.name = 'AbortError';
-        return rejectPromise(err);
-      }
-
-      const result = {
-        exit_code: exitCode !== null ? exitCode : (exitSignal ? null : 0),
-        stdout: Buffer.concat(stdoutChunks).toString('utf8'),
-        stderr: Buffer.concat(stderrChunks).toString('utf8'),
-        truncated: stdoutTruncated || stderrTruncated,
-      };
-
-      resolvePromise(result);
+      finish(exitCode, exitSignal);
     });
   });
 }

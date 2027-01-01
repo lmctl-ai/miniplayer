@@ -75,7 +75,7 @@ test('failover requires HTTP 429 or a known pre-send failure', async () => {
   const cases = [
     ['HTTP 429', { statusCode: 429 }, true],
     ['nested HTTP 429', { cause: { response: { status: 429 } } }, true],
-    ...['ECONNREFUSED', 'EHOSTUNREACH', 'ENETUNREACH', 'ENOTFOUND', 'EAI_AGAIN', 'UND_ERR_CONNECT_TIMEOUT']
+    ...['ECONNREFUSED', 'EHOSTUNREACH', 'ENETUNREACH', 'ENOTFOUND', 'EAI_AGAIN', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT']
       .map(code => [code, wrapped(coded(code)), true]),
     ['connect ETIMEDOUT', coded('ETIMEDOUT', { syscall: 'connect' }), true],
     ['all addresses failed to connect', wrapped(new AggregateError([refused, coded('ENETUNREACH')])), true],
@@ -88,7 +88,7 @@ test('failover requires HTTP 429 or a known pre-send failure', async () => {
     ['total timeout', new DOMException('operation timed out', 'TimeoutError'), false],
     ['abort', new DOMException('operation aborted', 'AbortError'), false],
     ['socket hang-up', new Error('socket hang up'), false],
-    ...['ETIMEDOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT', 'ECONNRESET', 'UND_ERR_SOCKET']
+    ...['ETIMEDOUT', 'UND_ERR_BODY_TIMEOUT', 'ECONNRESET', 'UND_ERR_SOCKET']
       .map(code => [code, wrapped(coded(code)), false]),
   ];
   for (const [name, error, eligible] of cases) {

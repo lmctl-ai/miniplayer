@@ -182,27 +182,53 @@ export function hasProviderCredential(record, config = {}, env = process.env) {
   return route.requiresApiKey === false || Boolean(route.apiKey);
 }
 
-/** An API that redirects would take the key along to another host, so a redirect is an error. */
-const fetchWithoutRedirect = (input, init) => globalThis.fetch(input, { ...init, redirect: 'error' });
+/** Dead-connection guard: wait up to 5 minutes for response headers (first byte); no total limit once headers arrive. */
+export const FIRST_BYTE_TIMEOUT_MS = 300_000;
 
-export function createModel(record, config = {}, env = process.env) {
+/** An API that redirects would take the key along to another host, so a redirect is an error. */
+export function createFetch({ fetchImpl = globalThis.fetch, firstByteTimeoutMs = FIRST_BYTE_TIMEOUT_MS } = {}) {
+  return async (input, init = {}) => {
+    if (!(firstByteTimeoutMs > 0)) return fetchImpl(input, { ...init, redirect: 'error' });
+    const firstByte = new AbortController();
+    const outer = init.signal;
+    const signal = outer ? AbortSignal.any([outer, firstByte.signal]) : firstByte.signal;
+    const timer = setTimeout(() => {
+      const wait = firstByteTimeoutMs >= 1000 ? `${Math.round(firstByteTimeoutMs / 1000)}s` : `${firstByteTimeoutMs}ms`;
+      const error = new Error(`No response received from provider within ${wait}`);
+      error.code = 'UND_ERR_HEADERS_TIMEOUT';
+      firstByte.abort(error);
+    }, firstByteTimeoutMs);
+    timer.unref?.();
+    try {
+      return await fetchImpl(input, { ...init, redirect: 'error', signal });
+    } catch (error) {
+      if (firstByte.signal.aborted && !outer?.aborted) throw firstByte.signal.reason;
+      throw error;
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+}
+
+export function createModel(record, config = {}, env = process.env, { fetch: fetchImpl, firstByteTimeoutMs } = {}) {
   const route = resolveProviderRoute(record, config, env);
   if (route.requiresApiKey !== false && !route.apiKey) {
     // The env var to export, never a key value; the config key is a discouraged fallback.
     throw new MiniplayerError(`Missing API key for ${route.name}: export ${route.envKey}=... (or set provider.${route.name}.apiKey in the config; discouraged)`);
   }
+  const fetch = createFetch({ fetchImpl, firstByteTimeoutMs });
 
   if (route.kind === 'openai-compatible') {
     const provider = createOpenAICompatible({
       name: route.name,
       baseURL: route.baseURL,
-      fetch: fetchWithoutRedirect,
+      fetch,
       ...(route.apiKey ? { apiKey: route.apiKey } : {}),
     });
     return provider(route.modelId);
   }
 
-  const options = { fetch: fetchWithoutRedirect, ...(route.apiKey ? { apiKey: route.apiKey } : {}) };
+  const options = { fetch, ...(route.apiKey ? { apiKey: route.apiKey } : {}) };
   if (route.baseURL) options.baseURL = route.baseURL;
   return route.create(options)(route.modelId);
 }
@@ -343,11 +369,13 @@ async function requestWithBackoff(request, {
  * without a way to run them: the agent loop validates and executes every call itself.
  */
 export async function generateStep({
-  record, config, env = process.env, prompt, messages, system, tools = [], signal, timeoutMs, failoverOnRateLimit = false,
-  onRetry, estimatedTokens, generateText: callGenerateText = generateText, retryClock = { now: Date.now, wait: sleep },
+  record, config, env = process.env, prompt, messages, system, tools = [], signal, timeoutMs, firstByteTimeoutMs,
+  failoverOnRateLimit = false, onRetry, estimatedTokens, generateText: callGenerateText = generateText,
+  retryClock = { now: Date.now, wait: sleep },
 }) {
   if (isMockRecord(record)) return generateMock({ record, prompt, messages, system, signal });
   const deadline = timeoutMs ?? resolveRequestTimeoutMs(config, env);
+  const firstByte = firstByteTimeoutMs ?? (deadline > 0 ? Math.max(FIRST_BYTE_TIMEOUT_MS, deadline) : FIRST_BYTE_TIMEOUT_MS);
   const deadlineSignal = deadline > 0 ? AbortSignal.timeout(deadline) : undefined;
   const signals = [signal, deadlineSignal].filter(Boolean);
   const controller = new AbortController();
@@ -360,7 +388,7 @@ export async function generateStep({
   try {
     controller.signal.throwIfAborted();
     const options = {
-      model: createModel(record, config, env),
+      model: createModel(record, config, env, { firstByteTimeoutMs: firstByte }),
       // The SDK also retries ambiguous transport failures. Only retry explicit overload responses here.
       maxRetries: 0,
       messages: record.miniplayer.sdk === 'anthropic' ? markForCache(messages, tools) : messages,

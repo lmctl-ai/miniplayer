@@ -7,7 +7,7 @@ import { parseToolConfigItem } from './external-tools.js';
 import { validatePermissions } from './permissions.js';
 import { BUILT_IN_TOOL_NAMES } from './tools/index.js';
 
-export const DEFAULT_REQUEST_TIMEOUT_MS = 60_000;
+export const DEFAULT_REQUEST_TIMEOUT_MS = 0;
 const MAX_REQUEST_TIMEOUT_MS = 2_147_483_647;
 
 function parseRequestTimeout(value, source, allowString) {

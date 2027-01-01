@@ -75,7 +75,7 @@ export class AcpAgent {
     } catch (error) { throw invalid(`Unable to read system prompt file ${this.systemFile}: ${error.message}`); }
     try {
       const agent = await new Agent({
-        runtime: this.runtime, transcript, selector: this.model, system, timeoutMs: 0,
+        runtime: this.runtime, transcript, selector: this.model, system,
         config: mock ? {} : (await this.runtime.loadConfig(undefined, this.runtime.env) ?? {}),
         loadRecords: mock ? async () => [] : () => this.records(),
         contextFiles: this.contextFiles, permissions: this.permissions, tools: this.tools,

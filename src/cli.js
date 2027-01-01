@@ -343,13 +343,26 @@ async function createAgent(options, transcript, runtime, extra = {}) {
   }).prepare();
 }
 
-async function wrapUp(agent, io, onEvent) {
+async function wrapUp(agent, io, onEvent, signal) {
   try {
-    const reply = await agent.turn(WRAP_UP_PROMPT, { onEvent });
+    const reply = await agent.turn(WRAP_UP_PROMPT, { onEvent, signal });
     if (reply) io.stdout.write(reply.endsWith('\n') ? reply : `${reply}\n`);
   } catch (error) {
-    io.stderr.write(`wrap-up error: ${error.message}\n`);
+    io.stderr.write(signal?.aborted ? 'wrap-up cancelled\n' : `wrap-up error: ${error.message}\n`);
   }
+}
+
+function withSignalAbort(work) {
+  const controller = new AbortController();
+  let signalExit = 0;
+  const handlers = Object.entries(SIGNAL_EXIT).map(([name, code]) => {
+    const handler = () => { signalExit ||= code; controller.abort(); };
+    process.on(name, handler);
+    return [name, handler];
+  });
+  return Promise.resolve(work(controller.signal, () => signalExit)).finally(() => {
+    for (const [name, handler] of handlers) process.removeListener(name, handler);
+  });
 }
 
 async function runCommand(args, io, runtime, preloadedPrompt) {
@@ -373,32 +386,29 @@ async function runCommand(args, io, runtime, preloadedPrompt) {
 
   const transcript = openTranscript(options.session, runtime);
   const agent = await createAgent(options, transcript, runtime, { bare: true });
-  const controller = new AbortController();
-  let signalExit = 0;
-  const signalHandlers = Object.entries(SIGNAL_EXIT).map(([name, code]) => {
-    const handler = () => { signalExit ||= code; controller.abort(); };
-    process.on(name, handler);
-    return [name, handler];
-  });
-  let text;
-  try {
-    text = await agent.turn(prompt, { signal: controller.signal });
-  } catch (error) {
-    if (signalExit) {
-      io.stderr.write('turn cancelled\n');
-      if (options.session) io.stderr.write(`session: ${transcript.id}\n`);
-      return signalExit;
+  return withSignalAbort(async (signal, signalExit) => {
+    const entriesBefore = transcript.entries.length;
+    let text;
+    try {
+      text = await agent.turn(prompt, { signal });
+    } catch (error) {
+      if (signalExit()) {
+        io.stderr.write('turn cancelled\n');
+        if (options.session) io.stderr.write(`session: ${transcript.id}\n`);
+        return signalExit();
+      }
+      if (options.session && !options.json && transcript.entries.length > entriesBefore) {
+        io.stderr.write(`session: ${transcript.id}\n`);
+      }
+      throw error;
     }
-    throw error;
-  } finally {
-    for (const [name, handler] of signalHandlers) process.removeListener(name, handler);
-  }
-  if (options.json) io.stdout.write(`${JSON.stringify({ sessionId: transcript.id, text })}\n`);
-  // A terminal gets its prompt on a new line; a pipe or file gets the text alone, as before.
-  else io.stdout.write(io.stdout.isTTY && !text.endsWith('\n') ? `${text}\n` : text);
-  if (options.session && !options.json) io.stderr.write(`session: ${transcript.id}\n`);
-  if (options.wrapUp) await wrapUp(agent, io);
-  return 0;
+    if (options.json) io.stdout.write(`${JSON.stringify({ sessionId: transcript.id, text })}\n`);
+    // A terminal gets its prompt on a new line; a pipe or file gets the text alone, as before.
+    else io.stdout.write(io.stdout.isTTY && !text.endsWith('\n') ? `${text}\n` : text);
+    if (options.session && !options.json) io.stderr.write(`session: ${transcript.id}\n`);
+    if (options.wrapUp) await wrapUp(agent, io, undefined, signal);
+    return signalExit() || 0;
+  });
 }
 
 async function chatCommand(args, io, runtime) {
@@ -409,8 +419,7 @@ async function chatCommand(args, io, runtime) {
   }
   const transcript = openTranscript(options.session ?? 'new', runtime);
   const agent = await createAgent(options, transcript, runtime, {
-    // Nobody is timing an interactive turn; Ctrl-C ends it.
-    timeoutMs: 0, contextFiles: options.contextFiles, permissions: options.permissions, tools: options.tools,
+    contextFiles: options.contextFiles, permissions: options.permissions, tools: options.tools,
   });
   const onEvent = (event) => {
     if (event.type === 'tool_call') io.stderr.write(formatToolTrace(event));
@@ -499,7 +508,14 @@ async function chatCommand(args, io, runtime) {
     return signalExit;
   }
   if (used && !lastTurnFailed && (options.wrapUp ?? agent.config.wrapUp ?? agent.config.durableMemory)) {
-    await wrapUp(agent, io, (event) => { if (event.type === 'tool_call' || event.type === 'usage') onEvent(event); });
+    const wrapSignalExit = await withSignalAbort(async (signal, exitCode) => {
+      await wrapUp(agent, io, (event) => { if (event.type === 'tool_call' || event.type === 'usage') onEvent(event); }, signal);
+      return exitCode();
+    });
+    if (wrapSignalExit) {
+      io.stderr.write(`session: ${transcript.id}\n`);
+      return wrapSignalExit;
+    }
   }
   if (used) io.stderr.write(`session: ${transcript.id}\n`);
   return !io.stdin?.isTTY && lastTurnFailed ? 1 : 0;
@@ -628,9 +644,21 @@ async function classifyCommand(args, io, runtime) {
   }
   requireText(responseText, 'Classification input');
   const agent = await createAgent(options, openTranscript(undefined, runtime), runtime, { bare: true });
-  const classification = parseClassificationOutput(await agent.turn(buildClassificationPrompt(responseText)));
-  io.stdout.write(`${JSON.stringify(classification)}\n`);
-  return 0;
+  return withSignalAbort(async (signal, signalExit) => {
+    let raw;
+    try {
+      raw = await agent.turn(buildClassificationPrompt(responseText), { signal });
+    } catch (error) {
+      if (signalExit()) {
+        io.stderr.write('turn cancelled\n');
+        return signalExit();
+      }
+      throw error;
+    }
+    const classification = parseClassificationOutput(raw);
+    io.stdout.write(`${JSON.stringify(classification)}\n`);
+    return 0;
+  });
 }
 
 export async function execute(args, io, dependencies = {}) {

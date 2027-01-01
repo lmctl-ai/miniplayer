@@ -29,8 +29,9 @@ test('an explicit empty config preserves built-in defaults', async () => {
   assert.deepEqual(await loadConfig(fixture('config-empty.json')), {});
 });
 
-test('request timeout uses environment precedence and defaults to 60 seconds', () => {
-  assert.equal(resolveRequestTimeoutMs({}, {}), DEFAULT_REQUEST_TIMEOUT_MS);
+test('request timeout defaults to none (0) and honors config and environment precedence', () => {
+  assert.equal(DEFAULT_REQUEST_TIMEOUT_MS, 0);
+  assert.equal(resolveRequestTimeoutMs({}, {}), 0);
   assert.equal(resolveRequestTimeoutMs({ requestTimeoutMs: 45_000 }, {}), 45_000);
   assert.equal(resolveRequestTimeoutMs(
     { requestTimeoutMs: 45_000 },

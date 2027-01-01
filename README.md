@@ -126,15 +126,16 @@ If the catalog has no default marks or none can be used, specify `-m`; see `mini
 
 Miniplayer prints each automatically attempted model to stderr. Before the first model step succeeds, automatic
 selection moves to the next candidate, if any, on HTTP 429, HTTP 403 from `llmproxy` (model refused for that key),
-connection refused, host or network unreachable, DNS failure, or connect timeout. If `llmproxy` returns HTTP 402
+connection refused, host or network unreachable, DNS failure, connect timeout, or 5 minutes without response headers
+(first byte). If `llmproxy` returns HTTP 402
 (budget used up), miniplayer stops immediately and shows its message without trying other models.
 On the last or only candidate, or after selecting a model, a 429 retries the same model.
 Overload responses (HTTP 503 or 529) also retry the same model.
 Retries honor `Retry-After` and `"try again in ..."` rate-limit hints (up to 60s per wait) within a bounded retry
 window, reporting one line on stderr (or an ACP notice) when waiting; if a single request alone exceeds a
-tokens-per-minute limit, `chat` and `acp` compact the session first and retry. In `run` and `classify`, the request
-timeout still applies. Header, body or total timeouts, connection resets, and socket hang-ups are not retried: the
-provider may already have billed the request.
+tokens-per-minute limit, `chat` and `acp` compact the session first and retry. When explicitly set, `requestTimeoutMs`
+/ `MINIPLAYER_REQUEST_TIMEOUT_MS` still applies to the whole request. Body or total timeouts, connection resets, and
+socket hang-ups are not retried: the provider may already have billed the request.
 
 - **Brand-new models**: `<provider>/<any-model>` works for any provider the catalog routes, even if
   that exact model is not listed yet. An unknown provider fails with the list of known providers.
@@ -231,7 +232,7 @@ what the level does not allow is refused. MCP servers and image prompts are not 
 | `read` | Reads a text file (up to 2000 lines or 50 KB at a time) or attaches an image |
 | `edit` | Replaces exact pieces of text; several edits of one file go in one call |
 | `write` | Creates or replaces a file |
-| `bash` | Runs a command, with a timeout; the whole process group is stopped on timeout or cancel |
+| `bash` | Runs a command (no default timeout; optional timeout in seconds); the whole process group is stopped on timeout or cancel, keeping partial output |
 
 `read` recognizes PNG, JPEG, WebP, GIF and BMP by content. Images over 1600 pixels on their longest side
 are resized proportionally; smaller images are not enlarged. BMP is converted even when no resizing
@@ -345,7 +346,6 @@ Example configuration:
 
 ```json
 {
-  "requestTimeoutMs": 60000,
   "permissions": { "level": "workspace" },
   "tools": ["git"],
   "contextWindow": { "ollama/qwen2.5:14b": 32768 }
@@ -356,7 +356,7 @@ Example configuration:
 
 Model selection is not a config option. Old `model`, `pool`, `poolOrdered` and `aliases` entries are ignored;
 miniplayer reports once that they can be deleted, including the config path.
-- `requestTimeoutMs`: request timeout of `run` and `classify` (default 60000). `chat` and `acp` have none.
+- `requestTimeoutMs` (or `MINIPLAYER_REQUEST_TIMEOUT_MS`): optional total request timeout in milliseconds for all commands (`run`, `classify`, `chat`, `acp`, compaction and wrap-up). Off by default; dead connections still fail over on connect failure or after 5 minutes without response headers.
 - `permissions`: see "Permissions".
 - `tools`: external tools, see "External tools".
 - `maxSteps`: model steps in one turn (default 100).

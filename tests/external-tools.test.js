@@ -1,7 +1,11 @@
 import './isolate.js';
 import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import { tempDir } from './helpers.js';
 import {
   createExternalTools,
   executeExternalTool,
@@ -128,14 +132,22 @@ test('a failing tool is an error result, and a result can be cut to fit the mode
   assert.match(text, /^\{"exit_code":0,"stdout":"X+\n\[Result cut to 1000 bytes/);
 });
 
-test('external tool abort cancels in-flight execution and throws AbortError', async () => {
+test('external tool abort cancels in-flight execution, throws AbortError, and preserves partial output', async (t) => {
   const controller = new AbortController();
+  t.after(() => controller.abort());
   const [tool] = createExternalTools([faketool]);
+  const marker = join(tempDir(t), 'ready');
 
-  const promise = tool.execute({ args: ['sleep', '10000'] }, { signal: controller.signal });
-  setTimeout(() => controller.abort(), 50);
+  const promise = tool.execute({ args: ['sleep', '10000', 'partial-line', marker] }, { signal: controller.signal });
+  while (!existsSync(marker)) await delay(20, undefined, { signal: t.signal });
+  await delay(50);
+  controller.abort();
 
-  await assert.rejects(promise, { name: 'AbortError' });
+  await assert.rejects(promise, (err) => {
+    assert.equal(err.name, 'AbortError');
+    assert.match(err.message, /partial-line[\s\S]*The tool operation was aborted/);
+    return true;
+  });
 });
 
 test('pre-aborted signal throws immediately without spawning', async () => {

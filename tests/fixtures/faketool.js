@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { readFileSync, writeSync } from 'node:fs';
+import { readFileSync, writeFileSync, writeSync } from 'node:fs';
 
 const args = process.argv.slice(2);
 
@@ -58,6 +58,8 @@ if (op === 'big') {
 
 if (op === 'sleep') {
   const ms = Number(opArgs[0]) || 5000;
+  if (opArgs[1]) process.stdout.write(`${opArgs[1]}\n`);
+  if (opArgs[2]) writeFileSync(opArgs[2], '');
   setTimeout(() => process.exit(0), ms);
 } else {
   process.stderr.write(`unknown op: ${op}\n`);

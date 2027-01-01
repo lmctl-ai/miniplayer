@@ -329,7 +329,8 @@ test('bash: long output keeps the end and saves everything privately', async (t)
   t.after(() => rmSync(longPath));
 });
 
-test('bash: timeout and cancel kill the whole process group and keep the output', { timeout: 20000 }, async (t) => {
+test('bash: no default timeout, optional timeout still enforced, and cancel kills group keeping output', { timeout: 20000 }, async (t) => {
+  assert.match(tools.bash.parameters.properties.timeout.description, /no default timeout/);
   const { cwd, run } = setup(t);
   const slow = '(sleep 3; touch survived) & echo started; sleep 30';
   const timedOut = await run('bash', { command: slow, timeout: 0.3 });
