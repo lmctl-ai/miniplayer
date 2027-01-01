@@ -397,7 +397,7 @@ async function runCommand(args, io, runtime, preloadedPrompt) {
         if (options.session) io.stderr.write(`session: ${transcript.id}\n`);
         return signalExit();
       }
-      if (options.session && !options.json && transcript.entries.length > entriesBefore) {
+      if (options.session && transcript.entries.length > entriesBefore) {
         io.stderr.write(`session: ${transcript.id}\n`);
       }
       throw error;

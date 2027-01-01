@@ -185,13 +185,23 @@ export function hasProviderCredential(record, config = {}, env = process.env) {
 /** Dead-connection guard: wait up to 5 minutes for response headers (first byte); no total limit once headers arrive. */
 export const FIRST_BYTE_TIMEOUT_MS = 300_000;
 
+function anySignal(signals) {
+  if (typeof AbortSignal.any === 'function') return AbortSignal.any(signals);
+  const combined = new AbortController();
+  for (const s of signals) {
+    if (s.aborted) { combined.abort(s.reason); return combined.signal; }
+    s.addEventListener('abort', () => combined.abort(s.reason), { once: true });
+  }
+  return combined.signal;
+}
+
 /** An API that redirects would take the key along to another host, so a redirect is an error. */
 export function createFetch({ fetchImpl = globalThis.fetch, firstByteTimeoutMs = FIRST_BYTE_TIMEOUT_MS } = {}) {
   return async (input, init = {}) => {
     if (!(firstByteTimeoutMs > 0)) return fetchImpl(input, { ...init, redirect: 'error' });
     const firstByte = new AbortController();
     const outer = init.signal;
-    const signal = outer ? AbortSignal.any([outer, firstByte.signal]) : firstByte.signal;
+    const signal = outer ? anySignal([outer, firstByte.signal]) : firstByte.signal;
     const timer = setTimeout(() => {
       const wait = firstByteTimeoutMs >= 1000 ? `${Math.round(firstByteTimeoutMs / 1000)}s` : `${firstByteTimeoutMs}ms`;
       const error = new Error(`No response received from provider within ${wait}`);

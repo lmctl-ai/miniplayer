@@ -56,7 +56,7 @@ test('a dead connection with no first byte fails with UND_ERR_HEADERS_TIMEOUT an
   const slowBodyServer = createServer((_req, res) => {
     res.writeHead(200, { 'content-type': 'text/plain' });
     res.flushHeaders();
-    setTimeout(() => res.end('slow-body-ok'), 90);
+    setTimeout(() => res.end('slow-body-ok'), 1150);
   });
   const hungServer = createServer(() => { /* never sends headers */ });
   const goodServer = createServer((req, res) => {
@@ -74,12 +74,14 @@ test('a dead connection with no first byte fails with UND_ERR_HEADERS_TIMEOUT an
     t.after(() => { srv.closeAllConnections(); return new Promise((resolve) => srv.close(resolve)); });
   }
 
-  const guardedFetch = createFetch({ firstByteTimeoutMs: 40 });
-  const res = await guardedFetch(`http://127.0.0.1:${slowBodyServer.address().port}/`);
+  // Generous first-byte limit (1s) so slow Windows runners easily receive flushed headers, while the 1.15s body still finishes.
+  const slowFetch = createFetch({ firstByteTimeoutMs: 1000 });
+  const res = await slowFetch(`http://127.0.0.1:${slowBodyServer.address().port}/`);
   assert.equal(await res.text(), 'slow-body-ok');
 
+  // Short limit only against the server that never sends headers.
   await assert.rejects(
-    guardedFetch(`http://127.0.0.1:${hungServer.address().port}/`),
+    createFetch({ firstByteTimeoutMs: 50 })(`http://127.0.0.1:${hungServer.address().port}/`),
     (error) => error.code === 'UND_ERR_HEADERS_TIMEOUT' && /No response received/.test(error.message),
   );
 
@@ -94,7 +96,10 @@ test('a dead connection with no first byte fails with UND_ERR_HEADERS_TIMEOUT an
       },
     }),
     loadCatalog: async () => [fallback, retryRecord],
-    generate: (options) => generateStep({ ...options, firstByteTimeoutMs: 50 }),
+    generate: (options) => generateStep({
+      ...options,
+      firstByteTimeoutMs: options.record.miniplayer.id === retryRecord.miniplayer.id ? 50 : 5000,
+    }),
   });
   assert.equal(code, 0, io.output().stderr);
   assert.equal(io.output().stdout, 'from-fallback');
