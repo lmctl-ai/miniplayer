@@ -1,6 +1,8 @@
 import http from 'node:http';
 import https from 'node:https';
+import net from 'node:net';
 import { Readable, Transform } from 'node:stream';
+import tls from 'node:tls';
 import { setTimeout as sleep } from 'node:timers/promises';
 import zlib from 'node:zlib';
 import { createAnthropic } from '@ai-sdk/anthropic';
@@ -191,6 +193,64 @@ export const CONNECT_TIMEOUT_MS = 30_000;
 /** Silence limit once an SSE stream has begun sending bytes (reset on every raw byte, including keep-alives). */
 export const STREAM_IDLE_TIMEOUT_MS = 600_000;
 
+const stripBrackets = (host) => host.replace(/^\[|\]$/g, '');
+
+function matchesNoProxy(targetUrl, noProxy) {
+  if (typeof noProxy !== 'string' || !noProxy.trim()) return false;
+  const targetHost = stripBrackets(targetUrl.hostname.toLowerCase()).replace(/\.$/, '');
+  const targetPort = targetUrl.port || (targetUrl.protocol === 'https:' ? '443' : '80');
+  const targetIsIp = net.isIP(targetHost) !== 0;
+
+  for (const rawEntry of noProxy.split(',')) {
+    const entry = rawEntry.trim().toLowerCase();
+    if (!entry) continue;
+    if (entry === '*') return true;
+    let entryHost;
+    let entryPort = '';
+    if (entry.startsWith('[')) {
+      const match = /^\[([^\]]+)\](?::(\d+))?$/.exec(entry);
+      if (!match) continue;
+      entryHost = match[1];
+      entryPort = match[2] ?? '';
+    } else {
+      const firstColon = entry.indexOf(':');
+      if (firstColon !== -1 && firstColon === entry.lastIndexOf(':')) {
+        entryHost = entry.slice(0, firstColon);
+        entryPort = entry.slice(firstColon + 1);
+      } else {
+        entryHost = entry;
+      }
+    }
+    if (entryPort && entryPort !== targetPort) continue;
+    const bare = entryHost.replace(/^\*?\./, '').replace(/\.$/, '');
+    if (!bare) continue;
+    if (targetHost === bare || (!targetIsIp && targetHost.endsWith(`.${bare}`))) return true;
+  }
+  return false;
+}
+
+/** Resolve the HTTP(S) proxy URL for `targetUrl` from `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY` (lowercase first). */
+export function resolveProxyUrl(targetUrl, env = process.env) {
+  if (!env) return null;
+  if (matchesNoProxy(targetUrl, env.no_proxy || env.NO_PROXY)) return null;
+  const raw = (targetUrl.protocol === 'https:'
+    ? (env.https_proxy || env.HTTPS_PROXY)
+    : (env.http_proxy || env.HTTP_PROXY))?.trim();
+  if (!raw) return null;
+  const withScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(raw) ? raw : `http://${raw}`;
+  const proxyUrl = new URL(withScheme);
+  if (proxyUrl.protocol !== 'http:' && proxyUrl.protocol !== 'https:') {
+    throw new TypeError(`Unsupported proxy protocol: ${proxyUrl.protocol}`);
+  }
+  return proxyUrl;
+}
+
+function proxyAuthorization(proxyUrl) {
+  if (!proxyUrl.username && !proxyUrl.password) return undefined;
+  const credentials = `${decodeURIComponent(proxyUrl.username)}:${decodeURIComponent(proxyUrl.password)}`;
+  return `Basic ${Buffer.from(credentials).toString('base64')}`;
+}
+
 async function readBodyBytes(body) {
   if (body == null) return null;
   if (typeof body === 'string') return Buffer.from(body);
@@ -204,18 +264,21 @@ async function readBodyBytes(body) {
 
 /**
  * Streaming HTTP/HTTPS fetch over node:http(s), bypassing undici/Bun fixed 300s/360s headers and body timeouts.
- * Refuses redirects so API keys are never forwarded to another host. Pre-headers and pre-first-body-byte thinking
- * have no timeout; once an SSE stream begins delivering bytes, prolonged silence aborts with STREAM_IDLE_TIMEOUT.
+ * Honors HTTP_PROXY, HTTPS_PROXY, and NO_PROXY across Node and Bun. Refuses redirects so API keys are never
+ * forwarded to another host. Pre-headers and pre-first-body-byte thinking have no timeout; once an SSE stream
+ * begins delivering bytes, prolonged silence aborts with STREAM_IDLE_TIMEOUT.
  */
 export function createFetch({
   connectTimeoutMs = CONNECT_TIMEOUT_MS,
   streamIdleTimeoutMs = STREAM_IDLE_TIMEOUT_MS,
+  env = process.env,
+  tlsOptions,
 } = {}) {
   return async (input, init = {}) => {
     const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
     const isHttps = url.protocol === 'https:';
     if (!isHttps && url.protocol !== 'http:') throw new TypeError(`Unsupported protocol: ${url.protocol}`);
-    const mod = isHttps ? https : http;
+    const proxyUrl = resolveProxyUrl(url, env);
     const isRequest = typeof input === 'object' && input !== null && !(input instanceof URL);
     const method = init.method ?? (isRequest ? input.method : undefined) ?? 'GET';
     const signal = init.signal ?? (isRequest ? input.signal : undefined);
@@ -235,6 +298,9 @@ export function createFetch({
     return new Promise((resolve, reject) => {
       let settled = false;
       const streams = [];
+      let req = null;
+      let tunnelSocket = null;
+      let tlsSocket = null;
       let connectTimer = null;
       let idleTimer = null;
 
@@ -250,6 +316,12 @@ export function createFetch({
           if (!streams[i].destroyed) streams[i].destroy(err);
         }
       };
+      const destroyTransport = (err) => {
+        destroyStreams(err);
+        if (req && !req.destroyed) req.destroy(err);
+        if (tlsSocket && !tlsSocket.destroyed) tlsSocket.destroy(err);
+        if (tunnelSocket && !tunnelSocket.destroyed) tunnelSocket.destroy(err);
+      };
       const fail = (error) => {
         cleanup();
         if (!settled) { settled = true; reject(error); }
@@ -257,17 +329,16 @@ export function createFetch({
       const onAbort = () => {
         const reason = signal.reason ?? new DOMException('The operation was aborted', 'AbortError');
         cleanup();
-        destroyStreams(reason);
-        req.destroy(reason);
+        destroyTransport(reason);
         if (!settled) { settled = true; reject(reason); }
       };
 
-      const req = mod.request(url, { method, headers, timeout: 0 }, (res) => {
+      const onResponse = (res) => {
         clearConnect();
         streams.push(res);
         const status = res.statusCode ?? 200;
         if (status >= 300 && status < 400 && res.headers.location) {
-          res.destroy();
+          destroyTransport();
           fail(new TypeError('Redirect is not allowed'));
           return;
         }
@@ -340,38 +411,168 @@ export function createFetch({
           cleanup();
           if (!res.destroyed && !res.readableEnded) {
             res.destroy();
-            req.destroy();
+            req?.destroy();
           }
         });
 
         const webBody = Readable.toWeb(bodyStream);
         settled = true;
         resolve(new Response(webBody, { status, statusText: res.statusMessage ?? '', headers: resHeaders }));
-      });
+      };
 
-      if (connectTimeoutMs > 0) {
+      const startConnectTimer = () => {
+        if (!(connectTimeoutMs > 0)) return;
         connectTimer = setTimeout(() => {
           const err = new Error('Connection timed out');
           err.code = 'UND_ERR_CONNECT_TIMEOUT';
-          req.destroy(err);
+          destroyTransport(err);
+          fail(err);
         }, connectTimeoutMs);
         connectTimer.unref?.();
-      }
+      };
 
-      req.on('socket', (socket) => {
-        const connected = () => {
-          clearConnect();
-          socket.setKeepAlive?.(true, 30_000);
-        };
-        const event = isHttps ? 'secureConnect' : 'connect';
-        if (!socket.connecting && (!isHttps || socket._secureEstablished !== false)) connected();
-        else socket.once(event, connected);
-      });
+      const trackDirectSocket = (request, secure) => {
+        request.on('socket', (socket) => {
+          const connected = () => {
+            clearConnect();
+            socket.setKeepAlive?.(true, 30_000);
+          };
+          const event = secure ? 'secureConnect' : 'connect';
+          if (!socket.connecting && (!secure || socket._secureEstablished !== false)) connected();
+          else socket.once(event, connected);
+        });
+      };
 
-      req.on('error', fail);
       signal?.addEventListener('abort', onAbort, { once: true });
-      if (body !== null) req.end(body);
-      else req.end();
+      startConnectTimer();
+
+      if (proxyUrl && isHttps) {
+        const proxyIsHttps = proxyUrl.protocol === 'https:';
+        const proxyHost = stripBrackets(proxyUrl.hostname);
+        const proxyPort = Number(proxyUrl.port) || (proxyIsHttps ? 443 : 80);
+        const proxyAuth = proxyAuthorization(proxyUrl);
+        const authority = `${url.hostname}:${url.port || '443'}`;
+        // Open the CONNECT tunnel directly over net/tls so authority-form request targets work across all Node and Bun versions.
+        const socket = proxyIsHttps
+          ? tls.connect({
+            host: proxyHost,
+            port: proxyPort,
+            ...(net.isIP(proxyHost) ? {} : { servername: proxyHost }),
+            ...(tlsOptions ?? {}),
+          })
+          : net.connect({ host: proxyHost, port: proxyPort });
+        tunnelSocket = socket;
+
+        let headerBuf = Buffer.alloc(0);
+        const onConnectError = (err) => fail(err);
+        const onPrematureClose = () => fail(new Error('Proxy closed connection before CONNECT response'));
+        const onConnectData = (chunk) => {
+          headerBuf = Buffer.concat([headerBuf, chunk]);
+          const end = headerBuf.indexOf('\r\n\r\n');
+          if (end === -1) {
+            if (headerBuf.length > 65536) {
+              socket.destroy();
+              fail(new Error('Proxy CONNECT response headers too large'));
+            }
+            return;
+          }
+          socket.pause();
+          socket.off('data', onConnectData);
+          socket.off('end', onPrematureClose);
+          socket.off('close', onPrematureClose);
+          socket.off('error', onConnectError);
+
+          const head = headerBuf.subarray(end + 4);
+          const statusLine = headerBuf.subarray(0, end).toString('latin1').split('\r\n', 1)[0];
+          const match = /^HTTP\/\d+\.\d+\s+(\d{3})(?:\s+(.*))?$/.exec(statusLine);
+          if (!match) {
+            socket.destroy();
+            fail(new Error('Malformed proxy CONNECT response'));
+            return;
+          }
+          const code = Number(match[1]);
+          if (code !== 200) {
+            socket.destroy();
+            const reason = match[2]?.trim();
+            fail(new Error(`Proxy CONNECT failed: HTTP ${code}${reason ? ` ${reason}` : ''}`));
+            return;
+          }
+          if (settled || signal?.aborted) { socket.destroy(); return; }
+          if (head.length) socket.unshift(head);
+
+          const servername = stripBrackets(url.hostname);
+          tlsSocket = tls.connect({
+            socket,
+            ...(net.isIP(servername) ? {} : { servername }),
+            ...(tlsOptions ?? {}),
+          });
+          tlsSocket.on('error', fail);
+          tlsSocket.once('secureConnect', () => {
+            if (settled || signal?.aborted) { tlsSocket.destroy(); return; }
+            clearConnect();
+            const agent = new http.Agent({ keepAlive: false });
+            agent.createConnection = () => tlsSocket;
+            req = http.request({
+              hostname: servername,
+              port: url.port || 443,
+              path: `${url.pathname}${url.search}`,
+              method,
+              headers: { host: url.host, connection: 'close', ...headers },
+              timeout: 0,
+              agent,
+            }, onResponse);
+            req.on('error', fail);
+            if (body !== null) req.end(body);
+            else req.end();
+          });
+        };
+
+        socket.on('error', onConnectError);
+        socket.on('data', onConnectData);
+        socket.once('end', onPrematureClose);
+        socket.once('close', onPrematureClose);
+        socket.once(proxyIsHttps ? 'secureConnect' : 'connect', () => {
+          if (settled || signal?.aborted) { socket.destroy(); return; }
+          socket.setKeepAlive?.(true, 30_000);
+          const lines = [`CONNECT ${authority} HTTP/1.1`, `Host: ${authority}`];
+          if (proxyAuth) lines.push(`Proxy-Authorization: ${proxyAuth}`);
+          socket.write(`${lines.join('\r\n')}\r\n\r\n`);
+        });
+      } else if (proxyUrl) {
+        const proxyIsHttps = proxyUrl.protocol === 'https:';
+        const proxyMod = proxyIsHttps ? https : http;
+        const proxyAuth = proxyAuthorization(proxyUrl);
+        req = proxyMod.request({
+          protocol: proxyUrl.protocol,
+          hostname: stripBrackets(proxyUrl.hostname),
+          port: proxyUrl.port || (proxyIsHttps ? 443 : 80),
+          method,
+          path: url.href,
+          headers: {
+            host: url.host,
+            ...headers,
+            ...(proxyAuth ? { 'proxy-authorization': proxyAuth } : {}),
+          },
+          timeout: 0,
+          ...(proxyIsHttps && tlsOptions ? tlsOptions : {}),
+        }, onResponse);
+        trackDirectSocket(req, proxyIsHttps);
+        req.on('error', fail);
+        if (body !== null) req.end(body);
+        else req.end();
+      } else {
+        const mod = isHttps ? https : http;
+        req = mod.request(url, {
+          method,
+          headers,
+          timeout: 0,
+          ...(isHttps && tlsOptions ? tlsOptions : {}),
+        }, onResponse);
+        trackDirectSocket(req, isHttps);
+        req.on('error', fail);
+        if (body !== null) req.end(body);
+        else req.end();
+      }
     });
   };
 }
@@ -382,7 +583,7 @@ export function createModel(record, config = {}, env = process.env, { fetch: fet
     // The env var to export, never a key value; the config key is a discouraged fallback.
     throw new MiniplayerError(`Missing API key for ${route.name}: export ${route.envKey}=... (or set provider.${route.name}.apiKey in the config; discouraged)`);
   }
-  const fetch = fetchImpl ?? createFetch({ connectTimeoutMs, streamIdleTimeoutMs });
+  const fetch = fetchImpl ?? createFetch({ connectTimeoutMs, streamIdleTimeoutMs, env });
 
   if (route.kind === 'openai-compatible') {
     const provider = createOpenAICompatible({

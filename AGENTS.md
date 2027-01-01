@@ -55,8 +55,8 @@ Project knowledge lives in `durable-memory/`. Start at `durable-memory/index.md`
 10. **No default work timeouts; streaming on the wire**: `bash`, external tools, `run`, `classify`, `chat`, `acp`,
     compaction and wrap-up have no default total timeout (`bash` still takes an optional `timeout` in seconds;
     `requestTimeoutMs` / `MINIPLAYER_REQUEST_TIMEOUT_MS` apply when explicitly set). Every route streams on the wire over
-    `node:http`/`node:https` (`createFetch`), bypassing undici/Bun fixed 300s/360s limits so providers that send nothing
-    while thinking are never cut off. Pool failover happens only on pre-connect failures (`CONNECT_TIMEOUT_MS`, 30s),
+    `node:http`/`node:https` (`createFetch`), honoring `HTTP_PROXY`, `HTTPS_PROXY`, and `NO_PROXY` while bypassing
+    undici/Bun fixed 300s/360s limits so providers that send nothing while thinking are never cut off. Pool failover happens only on pre-connect failures (`CONNECT_TIMEOUT_MS`, 30s),
     HTTP 429, or llmproxy HTTP 403—never once the model has begun answering. Once an SSE stream starts delivering bytes,
     prolonged wire silence (`STREAM_IDLE_TIMEOUT_MS`, 10 min, reset on every raw byte including keep-alives) errors
     cleanly without retrying so the session goes on. Short discovery probes (version 2s, catalog 1s/10s, local Ollama
