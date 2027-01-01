@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { once } from 'node:events';
 import test from 'node:test';
+import { openaiSse } from './helpers.js';
 
 const bin = fileURLToPath(new URL('../bin/miniplayer.js', import.meta.url));
 const catalog = fileURLToPath(new URL('./fixtures/catalog.json', import.meta.url));
@@ -59,15 +60,8 @@ test('run and classify are pure: no tools sent, no preamble or context files in 
       reply = JSON.stringify({ label: 'task-done', reason: 'finished', confidence: 0.95 });
     }
 
-    res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({
-      id: `resp-${requests.length}`,
-      object: 'chat.completion',
-      created: Date.now(),
-      model: 'qwen2.5:14b',
-      choices: [{ index: 0, message: { role: 'assistant', content: reply }, finish_reason: 'stop' }],
-      usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
-    }));
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.end(openaiSse({ id: `resp-${requests.length}`, model: 'qwen2.5:14b', content: reply }));
   });
 
   server.listen(0, '127.0.0.1');

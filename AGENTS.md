@@ -28,9 +28,10 @@ Project knowledge lives in `durable-memory/`. Start at `durable-memory/index.md`
    `durable-memory/index.md` is read only with `"durableMemory": true`.
 3. **The caller owns the system prompt**: `--system` / `--system-file` replaces every section in every mode. Tools stay
    declared in `chat` and `acp` unless `--no-tools`.
-4. **One loop** (`src/agent-loop.js`): `Agent.turn()` serves all commands. One `generateText` call is one step. The loop, not
-   the AI SDK, validates and runs tool calls. A message is appended to the transcript before anything acts on it.
-   Pool failover happens only before the first step of a turn has succeeded.
+4. **One loop** (`src/agent-loop.js`): `Agent.turn()` serves all commands. One `streamText` call collected into a single
+   step is one step (streaming on the wire on every route). The loop, not the AI SDK, validates and runs tool calls. A
+   message is appended to the transcript before anything acts on it. Pool failover happens only before the first step of
+   a turn has succeeded.
 5. **Tools** (`src/tools/`, `src/external-tools.js`): `read`, `bash`, `edit`, `write`, plus configured external commands. A tool is
    `{name, description, parameters, snippet, guidelines, prepare?, execute}` and knows nothing about permissions. Errors are
    results for the model. A model with `supports_function_calling === false` runs tool-free with a warning.
@@ -51,12 +52,16 @@ Project knowledge lives in `durable-memory/`. Start at `durable-memory/index.md`
    stderr and `acp` emits `usage_update`. A failed compaction is a warning, and is not tried again in the same turn.
 9. **Secrets**: known key values are redacted (`src/redact.js`) from tool results and errors before they are stored, sent or
    printed. Never print a key value; name its variable.
-10. **No default work timeouts**: `bash`, external tools, `run`, `classify`, `chat`, `acp`, compaction and wrap-up have no
-    default total timeout (`bash` still takes an optional `timeout` in seconds; `requestTimeoutMs` /
-    `MINIPLAYER_REQUEST_TIMEOUT_MS` apply when explicitly set). Dead connections fail over in the pool on connect failure or
-    after 5 minutes without response headers (`FIRST_BYTE_TIMEOUT_MS`). Short discovery probes (version 2s, catalog 1s/10s,
-    local Ollama 1.5s, external tool `--list` 3s) stay bounded. Cancelling kills tool process groups and keeps partial output
-    in the transcript so a broken turn never loses prior work and the session goes on.
+10. **No default work timeouts; streaming on the wire**: `bash`, external tools, `run`, `classify`, `chat`, `acp`,
+    compaction and wrap-up have no default total timeout (`bash` still takes an optional `timeout` in seconds;
+    `requestTimeoutMs` / `MINIPLAYER_REQUEST_TIMEOUT_MS` apply when explicitly set). Every route streams on the wire over
+    `node:http`/`node:https` (`createFetch`), bypassing undici/Bun fixed 300s/360s limits so providers that send nothing
+    while thinking are never cut off. Pool failover happens only on pre-connect failures (`CONNECT_TIMEOUT_MS`, 30s),
+    HTTP 429, or llmproxy HTTP 403—never once the model has begun answering. Once an SSE stream starts delivering bytes,
+    prolonged wire silence (`STREAM_IDLE_TIMEOUT_MS`, 10 min, reset on every raw byte including keep-alives) errors
+    cleanly without retrying so the session goes on. Short discovery probes (version 2s, catalog 1s/10s, local Ollama
+    1.5s, external tool `--list` 3s) stay bounded. Cancelling kills tool process groups and keeps partial output in the
+    transcript so a broken turn never loses prior work and the session goes on.
 
 ## Provider routing (catalog routes)
 

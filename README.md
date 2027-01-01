@@ -124,17 +124,20 @@ If there is still no direct candidate, and both `llmproxy` settings are present
 defaults through `llmproxy` as `llmproxy/<provider>/<model>` in the same price order.
 If the catalog has no default marks or none can be used, specify `-m`; see `miniplayer models --routed`.
 
-Miniplayer prints each automatically attempted model to stderr. Before the first model step succeeds, automatic
-selection moves to the next candidate, if any, on HTTP 429, HTTP 403 from `llmproxy` (model refused for that key),
-connection refused, host or network unreachable, DNS failure, connect timeout, or 5 minutes without response headers
-(first byte). If `llmproxy` returns HTTP 402
+Miniplayer prints each automatically attempted model to stderr. Requests stream on the wire on every route over
+`node:http`/`node:https`, so providers that think silently past 5 minutes are not cut off by runtime HTTP defaults.
+Before the first model step succeeds, automatic selection moves to the next candidate, if any, on HTTP 429, HTTP 403
+from `llmproxy` (model refused for that key), connection refused, host or network unreachable, DNS failure, or connect
+timeout (30s). If `llmproxy` returns HTTP 402
 (budget used up), miniplayer stops immediately and shows its message without trying other models.
 On the last or only candidate, or after selecting a model, a 429 retries the same model.
 Overload responses (HTTP 503 or 529) also retry the same model.
 Retries honor `Retry-After` and `"try again in ..."` rate-limit hints (up to 60s per wait) within a bounded retry
 window, reporting one line on stderr (or an ACP notice) when waiting; if a single request alone exceeds a
 tokens-per-minute limit, `chat` and `acp` compact the session first and retry. When explicitly set, `requestTimeoutMs`
-/ `MINIPLAYER_REQUEST_TIMEOUT_MS` still applies to the whole request. Body or total timeouts, connection resets, and
+/ `MINIPLAYER_REQUEST_TIMEOUT_MS` still applies to the whole request. Once a stream has begun delivering bytes, 10
+minutes of complete wire silence (no data or keep-alives) fails the step cleanly without retrying or failing over so
+the session can continue without sending a second paid request. Header, body or total timeouts, connection resets, and
 socket hang-ups are not retried: the provider may already have billed the request.
 
 - **Brand-new models**: `<provider>/<any-model>` works for any provider the catalog routes, even if
@@ -356,7 +359,7 @@ Example configuration:
 
 Model selection is not a config option. Old `model`, `pool`, `poolOrdered` and `aliases` entries are ignored;
 miniplayer reports once that they can be deleted, including the config path.
-- `requestTimeoutMs` (or `MINIPLAYER_REQUEST_TIMEOUT_MS`): optional total request timeout in milliseconds for all commands (`run`, `classify`, `chat`, `acp`, compaction and wrap-up). Off by default; dead connections still fail over on connect failure or after 5 minutes without response headers.
+- `requestTimeoutMs` (or `MINIPLAYER_REQUEST_TIMEOUT_MS`): optional total request timeout in milliseconds for all commands (`run`, `classify`, `chat`, `acp`, compaction and wrap-up). Off by default; requests stream on the wire so thinking silently past 5 minutes is never cut off, while connect failures fail over after 30s and a stream silent for 10 minutes after data begins errors cleanly without retrying.
 - `permissions`: see "Permissions".
 - `tools`: external tools, see "External tools".
 - `maxSteps`: model steps in one turn (default 100).

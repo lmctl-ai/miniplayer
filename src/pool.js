@@ -3,10 +3,9 @@ import { PROXY_PROVIDER } from './providers.js';
 
 export const MODEL_SELECTION_HINT = 'Specify -m/--model; list routed models with miniplayer models --routed.';
 
-const DEAD_CONNECTION_CODES = new Set([
+const PRE_CONNECT_CODES = new Set([
   'ECONNREFUSED', 'ConnectionRefused', 'EHOSTUNREACH', 'ENETUNREACH',
-  'ENOTFOUND', 'EAI_AGAIN', 'EAI_FAIL', 'EAI_NODATA', 'EAI_NONAME',
-  'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT',
+  'ENOTFOUND', 'EAI_AGAIN', 'EAI_FAIL', 'EAI_NODATA', 'EAI_NONAME', 'UND_ERR_CONNECT_TIMEOUT',
 ]);
 
 export function isFailoverError(error, { hasNext = true, proxy = false } = {}) {
@@ -22,12 +21,12 @@ export function isFailoverError(error, { hasNext = true, proxy = false } = {}) {
     }
     if (current.cause) return eligible(current.cause, seen);
     // A bare ETIMEDOUT could be a timeout after the request was sent.
-    return DEAD_CONNECTION_CODES.has(current.code) || (current.code === 'ETIMEDOUT' && current.syscall === 'connect');
+    return PRE_CONNECT_CODES.has(current.code) || (current.code === 'ETIMEDOUT' && current.syscall === 'connect');
   }
   return eligible(error, new Set());
 }
 
-/** Only HTTP 429, HTTP 403 from llmproxy, and dead-connection failures advance to another candidate. */
+/** Only HTTP 429, HTTP 403 from llmproxy, and failures known to precede sending advance to another candidate. */
 export async function generateFromPool(candidates, generate, { signal, debug } = {}) {
   for (const [index, candidate] of candidates.entries()) {
     const hasNext = index + 1 < candidates.length;
