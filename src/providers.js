@@ -299,7 +299,6 @@ export function createFetch({
       let settled = false;
       const streams = [];
       let req = null;
-      let connectReq = null;
       let tunnelSocket = null;
       let tlsSocket = null;
       let connectTimer = null;
@@ -322,7 +321,6 @@ export function createFetch({
         if (req && !req.destroyed) req.destroy(err);
         if (tlsSocket && !tlsSocket.destroyed) tlsSocket.destroy(err);
         if (tunnelSocket && !tunnelSocket.destroyed) tunnelSocket.destroy(err);
-        if (connectReq && !connectReq.destroyed) connectReq.destroy(err);
       };
       const fail = (error) => {
         cleanup();
@@ -450,33 +448,58 @@ export function createFetch({
 
       if (proxyUrl && isHttps) {
         const proxyIsHttps = proxyUrl.protocol === 'https:';
-        const proxyMod = proxyIsHttps ? https : http;
+        const proxyHost = stripBrackets(proxyUrl.hostname);
+        const proxyPort = Number(proxyUrl.port) || (proxyIsHttps ? 443 : 80);
         const proxyAuth = proxyAuthorization(proxyUrl);
         const authority = `${url.hostname}:${url.port || '443'}`;
-        connectReq = proxyMod.request({
-          protocol: proxyUrl.protocol,
-          hostname: stripBrackets(proxyUrl.hostname),
-          port: proxyUrl.port || (proxyIsHttps ? 443 : 80),
-          method: 'CONNECT',
-          path: authority,
-          headers: {
-            host: authority,
-            ...(proxyAuth ? { 'proxy-authorization': proxyAuth } : {}),
-          },
-          timeout: 0,
-          ...(proxyIsHttps && tlsOptions ? tlsOptions : {}),
-        });
-        connectReq.on('connect', (proxyRes, socket, head) => {
-          tunnelSocket = socket;
-          if (settled || signal?.aborted) { socket.destroy(); return; }
-          if (proxyRes.statusCode !== 200) {
-            socket.destroy();
-            const suffix = proxyRes.statusMessage ? ` ${proxyRes.statusMessage}` : '';
-            fail(new Error(`Proxy CONNECT failed: HTTP ${proxyRes.statusCode}${suffix}`));
+        // Open the CONNECT tunnel directly over net/tls so authority-form request targets work across all Node and Bun versions.
+        const socket = proxyIsHttps
+          ? tls.connect({
+            host: proxyHost,
+            port: proxyPort,
+            ...(net.isIP(proxyHost) ? {} : { servername: proxyHost }),
+            ...(tlsOptions ?? {}),
+          })
+          : net.connect({ host: proxyHost, port: proxyPort });
+        tunnelSocket = socket;
+
+        let headerBuf = Buffer.alloc(0);
+        const onConnectError = (err) => fail(err);
+        const onPrematureClose = () => fail(new Error('Proxy closed connection before CONNECT response'));
+        const onConnectData = (chunk) => {
+          headerBuf = Buffer.concat([headerBuf, chunk]);
+          const end = headerBuf.indexOf('\r\n\r\n');
+          if (end === -1) {
+            if (headerBuf.length > 65536) {
+              socket.destroy();
+              fail(new Error('Proxy CONNECT response headers too large'));
+            }
             return;
           }
-          socket.setKeepAlive?.(true, 30_000);
-          if (head?.length) socket.unshift(head);
+          socket.pause();
+          socket.off('data', onConnectData);
+          socket.off('end', onPrematureClose);
+          socket.off('close', onPrematureClose);
+          socket.off('error', onConnectError);
+
+          const head = headerBuf.subarray(end + 4);
+          const statusLine = headerBuf.subarray(0, end).toString('latin1').split('\r\n', 1)[0];
+          const match = /^HTTP\/\d+\.\d+\s+(\d{3})(?:\s+(.*))?$/.exec(statusLine);
+          if (!match) {
+            socket.destroy();
+            fail(new Error('Malformed proxy CONNECT response'));
+            return;
+          }
+          const code = Number(match[1]);
+          if (code !== 200) {
+            socket.destroy();
+            const reason = match[2]?.trim();
+            fail(new Error(`Proxy CONNECT failed: HTTP ${code}${reason ? ` ${reason}` : ''}`));
+            return;
+          }
+          if (settled || signal?.aborted) { socket.destroy(); return; }
+          if (head.length) socket.unshift(head);
+
           const servername = stripBrackets(url.hostname);
           tlsSocket = tls.connect({
             socket,
@@ -502,9 +525,19 @@ export function createFetch({
             if (body !== null) req.end(body);
             else req.end();
           });
+        };
+
+        socket.on('error', onConnectError);
+        socket.on('data', onConnectData);
+        socket.once('end', onPrematureClose);
+        socket.once('close', onPrematureClose);
+        socket.once(proxyIsHttps ? 'secureConnect' : 'connect', () => {
+          if (settled || signal?.aborted) { socket.destroy(); return; }
+          socket.setKeepAlive?.(true, 30_000);
+          const lines = [`CONNECT ${authority} HTTP/1.1`, `Host: ${authority}`];
+          if (proxyAuth) lines.push(`Proxy-Authorization: ${proxyAuth}`);
+          socket.write(`${lines.join('\r\n')}\r\n\r\n`);
         });
-        connectReq.on('error', fail);
-        connectReq.end();
       } else if (proxyUrl) {
         const proxyIsHttps = proxyUrl.protocol === 'https:';
         const proxyMod = proxyIsHttps ? https : http;
