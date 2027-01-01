@@ -36,8 +36,5 @@
     "THIRD_PARTY_NOTICES.md",
     "THIRD_PARTY_NOTICES-APACHE-2.0.txt",
     "LICENSE"
-  ],
-  "publishConfig": {
-    "access": "public"
-  }
+  ]
 }

@@ -23,5 +23,5 @@ Miniplayer is a small Node 20+ ESM harness for language models: pure `run` and `
 
 ## Status and next
 
-- Version 3.0.0, see `2026-12-30-harness-v3.md`. Not released to npm yet.
+- Version 3.0.0, see `2026-12-30-harness-v3.md`. Published on GitHub Releases as standalone executables and installed directly via `lmctl install miniplayer` (no npm package).
 - Next: install Bun in a dedicated CI leg if binary builds should be verified on every push.

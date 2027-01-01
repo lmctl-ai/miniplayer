@@ -30,10 +30,13 @@ test('release workflow exists and satisfies automation security contract', () =>
     'Workflow must not contain push, pull_request, or schedule triggers',
   );
 
-  // Must contain required tokens for release automation
-  const requiredTokens = ['workflow_dispatch:', '--prerelease', '--latest=false', 'private-run-id'];
+  // Must contain required tokens for release automation and publish a normal latest GitHub release (no npm publish)
+  const requiredTokens = ['workflow_dispatch:', '--latest', 'private-run-id'];
   for (const token of requiredTokens) {
     assert.ok(content.includes(token), `Workflow must contain "${token}"`);
+  }
+  for (const forbidden of ['--prerelease', '--latest=false', 'publish-npm', 'npm publish', 'id-token']) {
+    assert.equal(content.includes(forbidden), false, `Workflow must not contain "${forbidden}"`);
   }
 
   // Permissions: minimal top-level contents: read, contents: write only on publish
@@ -413,7 +416,7 @@ test('lookup fault with exit 128 (inject via a fake git) -> aborts and gh is nev
 
     // Extract publish script block from release.yml
     const content = readFileSync(workflowPath, 'utf8');
-    const publishBlock = content.split('      - name: assemble and publish public prerelease')[1]
+    const publishBlock = content.split('      - name: assemble and publish public release')[1]
       .split('        run: |\n')[1];
     const publishScript = publishBlock.split('\n')
       .map(line => line.startsWith('          ') ? line.slice(10) : line)
