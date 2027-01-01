@@ -119,6 +119,36 @@ test('cancelling stops the tool, answers every pending call, and the session goe
   assert.ok(turn);
 });
 
+test('a broken turn after tool steps keeps completed work and partial output of an aborted external tool, and resumes cleanly', { timeout: 15000 }, async (t) => {
+  const { cwd, turn, session, resume, requests } = setup(t, [
+    calls(['write', { path: 'done.txt', content: 'saved\n' }]),
+    () => { throw Object.assign(new Error('No response received from provider within 300s'), { code: 'UND_ERR_HEADERS_TIMEOUT' }); },
+    'continued',
+  ]);
+  await assert.rejects(turn('first'), /No response received/);
+  assert.equal(readFileSync(join(cwd, 'done.txt'), 'utf8'), 'saved\n');
+  assert.equal(session().messages.at(-1).stopReason, 'error');
+  assert.equal(await resume().turn('keep going'), 'continued');
+  assert.ok(requests[2].messages.some((m) => m.role === 'tool' && m.content[0].toolName === 'write'));
+  assert.equal(requests[2].messages.at(-1).content, 'keep going');
+
+  const controller = new AbortController();
+  t.after(() => controller.abort());
+  const marker = join(tempDir(t), 'ext-ready');
+  const ext = setup(t, [
+    calls(['ext', { args: ['sleep', '10000', 'before-cancel', marker] }]),
+    'after-ext-cancel',
+  ], { config: { tools: [{ name: 'ext', command: faketool }] } });
+  const running = assert.rejects(ext.agent.turn('run ext', { signal: controller.signal }));
+  while (!existsSync(marker)) await delay(20, undefined, { signal: t.signal });
+  await delay(50);
+  controller.abort();
+  await running;
+  assert.match(results(ext.session())[0].content[0].text, /before-cancel[\s\S]*The tool operation was aborted/);
+  assert.equal(await ext.resume().turn('next'), 'after-ext-cancel');
+  assert.match(JSON.stringify(ext.requests[1].messages), /before-cancel/);
+});
+
 test('a session killed during a tool call can be resumed', async (t) => {
   const { agent, resume, requests, turn } = setup(t, ['first', 'second']);
   await turn('one');

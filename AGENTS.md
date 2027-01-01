@@ -51,6 +51,12 @@ Project knowledge lives in `durable-memory/`. Start at `durable-memory/index.md`
    stderr and `acp` emits `usage_update`. A failed compaction is a warning, and is not tried again in the same turn.
 9. **Secrets**: known key values are redacted (`src/redact.js`) from tool results and errors before they are stored, sent or
    printed. Never print a key value; name its variable.
+10. **No default work timeouts**: `bash`, external tools, `run`, `classify`, `chat`, `acp`, compaction and wrap-up have no
+    default total timeout (`bash` still takes an optional `timeout` in seconds; `requestTimeoutMs` /
+    `MINIPLAYER_REQUEST_TIMEOUT_MS` apply when explicitly set). Dead connections fail over in the pool on connect failure or
+    after 5 minutes without response headers (`FIRST_BYTE_TIMEOUT_MS`). Short discovery probes (version 2s, catalog 1s/10s,
+    local Ollama 1.5s, external tool `--list` 3s) stay bounded. Cancelling kills tool process groups and keeps partial output
+    in the transcript so a broken turn never loses prior work and the session goes on.
 
 ## Provider routing (catalog routes)
 

@@ -7,7 +7,6 @@ import { join } from 'node:path';
 import { signalGroup } from '../external-tools.js';
 import { MAX_BYTES, MAX_LINES, formatSize, tailLines } from './truncate.js';
 
-export const DEFAULT_TIMEOUT_SECONDS = 1800;
 const MAX_TIMEOUT_SECONDS = 2147483.647;
 const IDLE_AFTER_EXIT_MS = 100;
 
@@ -74,15 +73,17 @@ export const bash = {
     type: 'object',
     properties: {
       command: { type: 'string', description: 'Shell command to execute' },
-      timeout: { type: 'number', description: `Timeout in seconds (optional, default ${DEFAULT_TIMEOUT_SECONDS})` },
+      timeout: { type: 'number', description: 'Timeout in seconds (optional, no default timeout)' },
     },
     required: ['command'],
   },
   snippet: 'Execute bash commands (ls, grep, find, etc.)',
   guidelines: ['You can inspect MINIPLAYER_* environment variables for current model and session details.'],
-  async execute({ command, timeout = DEFAULT_TIMEOUT_SECONDS }, { cwd, env = process.env, signal, maxBytes = MAX_BYTES }) {
-    if (!Number.isFinite(timeout) || timeout <= 0) throw new Error('Invalid timeout: must be a finite number of seconds');
-    if (timeout > MAX_TIMEOUT_SECONDS) throw new Error(`Invalid timeout: maximum is ${MAX_TIMEOUT_SECONDS} seconds`);
+  async execute({ command, timeout }, { cwd, env = process.env, signal, maxBytes = MAX_BYTES }) {
+    if (timeout !== undefined) {
+      if (!Number.isFinite(timeout) || timeout <= 0) throw new Error('Invalid timeout: must be a finite number of seconds');
+      if (timeout > MAX_TIMEOUT_SECONDS) throw new Error(`Invalid timeout: maximum is ${MAX_TIMEOUT_SECONDS} seconds`);
+    }
     if (signal?.aborted) throw new Error('Command aborted');
     if (!existsSync(cwd)) throw new Error(`Working directory does not exist: ${cwd}\nCannot execute bash commands.`);
     const output = new Output(maxBytes);
@@ -94,9 +95,10 @@ export const bash = {
     const stop = (reason) => { stopped ??= reason; signalGroup(child, 'SIGKILL'); };
     const onAbort = () => stop('aborted');
     const onExit = () => signalGroup(child, 'SIGKILL'); // a detached group outlives this process otherwise
-    signal?.addEventListener('abort', onAbort, { once: true });
+    if (signal?.aborted) onAbort();
+    else signal?.addEventListener('abort', onAbort, { once: true });
     process.once('exit', onExit);
-    const timer = setTimeout(() => stop('timeout'), timeout * 1000);
+    const timer = timeout !== undefined ? setTimeout(() => stop('timeout'), timeout * 1000) : undefined;
     let exited = null;
     try {
       await new Promise((resolve, reject) => {
@@ -109,7 +111,7 @@ export const bash = {
         child.once('close', () => { clearTimeout(idle); resolve(); });
       });
     } finally {
-      clearTimeout(timer);
+      if (timer) clearTimeout(timer);
       signal?.removeEventListener('abort', onAbort);
       process.removeListener('exit', onExit);
       child.stdout?.destroy();

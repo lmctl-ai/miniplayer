@@ -262,5 +262,22 @@ test('run --session new|<id> continues one conversation across separate one-shot
     const stateless = await run('-m', 'openrouter/vendor/fast', '--json', '3');
     assert.equal(stateless.code, 1);
     assert.match(stateless.stderr, /--json requires --session/);
+
+    // A broken run --session turn still prints its session id so the session can continue.
+    const brokenIo = memoryIo();
+    assert.equal(await main(['run', '-m', 'openrouter/vendor/fast', '--session', 'new', '4'], brokenIo, {
+      ...dependencies,
+      generate: async () => { throw new Error('upstream broke'); },
+    }), 1);
+    const brokenId = /^session: (\S+)$/m.exec(brokenIo.output().stderr)?.[1];
+    assert.ok(brokenId, `expected session id on stderr: ${brokenIo.output().stderr}`);
+    assert.match(brokenIo.output().stderr, /error: upstream broke/);
+    const resumedIo = memoryIo();
+    assert.equal(await main(['run', '-m', 'openrouter/vendor/fast', '--session', brokenId, '6'], resumedIo, {
+      ...dependencies,
+      generate: async ({ messages }) => { seen.push({ messages }); return 'recovered'; },
+    }), 0, resumedIo.output().stderr);
+    assert.equal(resumedIo.output().stdout, 'recovered');
+    assert.deepEqual(seen.at(-1).messages, [{ role: 'user', content: '4\n\n6' }]);
   } finally { rmSync(home, { recursive: true, force: true }); }
 });

@@ -6,7 +6,7 @@ import test from 'node:test';
 
 import { marked, memoryIo, routed, tempDir } from './helpers.js';
 import { main } from '../src/index.js';
-import { createModel, generateStep, hasProviderCredential, parseRateLimitError, tryAgainMs } from '../src/providers.js';
+import { createFetch, createModel, generateStep, hasProviderCredential, parseRateLimitError, tryAgainMs } from '../src/providers.js';
 
 test('requires the key a route names before creating a model', () => {
   assert.throws(() => createModel(routed('openrouter/vendor/model'), {}, {}), /Missing API key.*OPENROUTER_API_KEY/);
@@ -19,7 +19,22 @@ test('a keyless provider counts as having a credential', () => {
   assert.equal(hasProviderCredential(routed('moonshot/kimi'), { provider: { moonshot: { apiKey: 'config-key' } } }, {}), true);
 });
 
-test('a model step passes a finite AbortSignal to the AI SDK call', async () => {
+test('a model step has no default total timeout, and honors an explicit MINIPLAYER_REQUEST_TIMEOUT_MS', async () => {
+  const unlimited = await generateStep({
+    record: routed('ollama/qwen2.5:14b'),
+    config: {},
+    messages: [{ role: 'user', content: 'hello' }],
+    env: {},
+    generateText: async ({ abortSignal }) => {
+      assert.ok(abortSignal instanceof AbortSignal);
+      assert.equal(abortSignal.aborted, false);
+      await new Promise((resolve) => setTimeout(resolve, 35));
+      assert.equal(abortSignal.aborted, false);
+      return { text: 'slow-ok' };
+    },
+  });
+  assert.equal(unlimited.text, 'slow-ok');
+
   const result = await generateStep({
     record: routed('ollama/qwen2.5:14b'),
     config: {},
@@ -35,6 +50,60 @@ test('a model step passes a finite AbortSignal to the AI SDK call', async () => 
     },
   });
   assert.equal(result.text, 'ok');
+});
+
+test('a dead connection with no first byte fails with UND_ERR_HEADERS_TIMEOUT and fails over in automatic pool, while slow bodies finish', async (t) => {
+  const slowBodyServer = createServer((_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/plain' });
+    res.flushHeaders();
+    setTimeout(() => res.end('slow-body-ok'), 1150);
+  });
+  const hungServer = createServer(() => { /* never sends headers */ });
+  const goodServer = createServer((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        id: 'ok', model: 'fallback', choices: [{ index: 0, message: { role: 'assistant', content: 'from-fallback' }, finish_reason: 'stop' }],
+      }));
+    });
+  });
+  for (const srv of [slowBodyServer, hungServer, goodServer]) {
+    srv.listen(0, '127.0.0.1');
+    await once(srv, 'listening');
+    t.after(() => { srv.closeAllConnections(); return new Promise((resolve) => srv.close(resolve)); });
+  }
+
+  // Generous first-byte limit (1s) so slow Windows runners easily receive flushed headers, while the 1.15s body still finishes.
+  const slowFetch = createFetch({ firstByteTimeoutMs: 1000 });
+  const res = await slowFetch(`http://127.0.0.1:${slowBodyServer.address().port}/`);
+  assert.equal(await res.text(), 'slow-body-ok');
+
+  // Short limit only against the server that never sends headers.
+  await assert.rejects(
+    createFetch({ firstByteTimeoutMs: 50 })(`http://127.0.0.1:${hungServer.address().port}/`),
+    (error) => error.code === 'UND_ERR_HEADERS_TIMEOUT' && /No response received/.test(error.message),
+  );
+
+  const fallback = marked(routed('deepseek/fixture-fallback', { pricing: { input_per_1m_tokens: 2, output_per_1m_tokens: 2 } }));
+  const io = memoryIo();
+  const code = await main(['run', 'hello'], io, {
+    env: retryEnv,
+    loadConfig: async () => ({
+      provider: {
+        openrouter: { baseURL: `http://127.0.0.1:${hungServer.address().port}/v1` },
+        deepseek: { baseURL: `http://127.0.0.1:${goodServer.address().port}/v1` },
+      },
+    }),
+    loadCatalog: async () => [fallback, retryRecord],
+    generate: (options) => generateStep({
+      ...options,
+      firstByteTimeoutMs: options.record.miniplayer.id === retryRecord.miniplayer.id ? 50 : 5000,
+    }),
+  });
+  assert.equal(code, 0, io.output().stderr);
+  assert.equal(io.output().stdout, 'from-fallback');
+  assert.equal(io.output().stderr, 'model: openrouter/fixture/primary\nmodel: deepseek/fixture-fallback\n');
 });
 
 test('a step disables SDK retries, sends inert tool definitions, and never stores OpenAI responses', async () => {
