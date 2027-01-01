@@ -1,6 +1,8 @@
 import './isolate.js';
 import assert from 'node:assert/strict';
+import { once } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
@@ -8,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 
 import { loadCatalog } from '../src/catalog.js';
-import { readSessions } from './helpers.js';
+import { bin, catalog as fixtureCatalog, readSessions, spawnTestChild, tempDir } from './helpers.js';
 import { MiniplayerError } from '../src/errors.js';
 import { main } from '../src/index.js';
 
@@ -38,6 +40,48 @@ test('--help prints usage to stdout and exits 0', async () => {
   assert.equal(await main(['--help'], io), 0);
   assert.equal(io.output().stderr, '');
   assert.match(io.output().stdout, /^Usage:/);
+});
+
+test('every subcommand accepts --help and -h without touching config or catalog', async () => {
+  const fail = async () => { throw new Error('must not be called for --help'); };
+  for (const command of ['chat', 'acp', 'run', 'classify', 'models', 'providers', 'sessions']) {
+    for (const flag of ['--help', '-h']) {
+      const io = memoryIo();
+      assert.equal(await main([command, flag], io, { loadConfig: fail, loadCatalog: fail }), 0, `${command} ${flag}`);
+      assert.equal(io.output().stderr, '', `${command} ${flag}`);
+      assert.match(io.output().stdout, new RegExp(`^Usage: miniplayer ${command}\\b`), `${command} ${flag}`);
+    }
+  }
+  const literal = memoryIo();
+  assert.equal(await main(['run', '-m', 'mock/Echo', '--', '--help'], literal), 0);
+  assert.equal(literal.output().stdout, '--help');
+});
+
+test('run --session prints the session id on stderr when stopped by SIGTERM or SIGINT', { skip: process.platform === 'win32' && 'Windows terminates without catchable POSIX signals', timeout: 15000 }, async (t) => {
+  for (const [signal, expectedCode] of [['SIGTERM', 143], ['SIGINT', 130]]) {
+    const cwd = tempDir(t);
+    const home = tempDir(t);
+    let arrived;
+    const ready = new Promise((resolve) => { arrived = resolve; });
+    const server = createServer((_req, _res) => { arrived(); });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    t.after(() => { server.closeAllConnections(); return new Promise((resolve) => server.close(resolve)); });
+
+    const { child } = spawnTestChild(t, [bin, 'run', '-m', 'ollama/qwen2.5', '--session', 'new', 'hello'], {
+      cwd,
+      env: { ...process.env, MINIPLAYER_HOME: home, MINIPLAYER_CATALOG: fixtureCatalog, OLLAMA_HOST: `http://127.0.0.1:${server.address().port}` },
+    });
+    let stderr = '';
+    child.stderr.setEncoding('utf8').on('data', (chunk) => { stderr += chunk; });
+    await ready;
+    child.kill(signal);
+    const [code] = await once(child, 'exit');
+    assert.equal(code, expectedCode, `${signal}: ${stderr}`);
+    const [stored] = readSessions(home);
+    assert.ok(stored, `${signal} must persist the session`);
+    assert.match(stderr, new RegExp(`^session: ${stored.header.id}$`, 'm'), `${signal}: ${stderr}`);
+  }
 });
 
 test('models uses the injected catalog loader', async () => {

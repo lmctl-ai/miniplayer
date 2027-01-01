@@ -324,7 +324,7 @@ test('HTTP 402 from llmproxy stops immediately and shows its message without try
   const chatIo = memoryIo('hello\n');
   assert.equal(await main(['chat'], chatIo, {
     env: { MINIPLAYER_HOME: tempDir(t) }, loadConfig: async () => proxyConfig, loadCatalog: async () => catalog,
-  }), 0);
+  }), 1);
   assert.equal(seen.length, 2);
   assert.match(chatIo.output().stderr, /model: llmproxy\/gemini\/cheapest\nerror: llmproxy: budget of \$5\.00 used up for \[redacted\]\n/);
   assert.doesNotMatch(chatIo.output().stderr, /llmproxy\/openai\/next/);

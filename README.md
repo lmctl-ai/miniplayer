@@ -159,8 +159,8 @@ miniplayer chat -m ollama/qwen2.5:14b --no-tools --no-context-files
 - Each tool call prints one line to stderr: `[tool] <name> <command, path or args>`.
 - After each turn with token usage, `chat` prints `[context: <used>/<size> tokens, cost: $<amount>]` to stderr (cost is omitted when the model has no catalog pricing).
 - `/compact` summarises the conversation so far, `/help` lists the commands, `/exit` leaves.
-- `Ctrl-C` cancels a running turn, including its commands; at the prompt it leaves.
-- On exit the session id is printed to stderr. Without `-m`, `--session` keeps the model that answered last.
+- `Ctrl-C` cancels a running turn, including its commands; at the prompt it leaves (when stdin is not a terminal, `SIGINT` stops the run like `SIGTERM`).
+- On exit (including `SIGTERM` or `SIGINT`), the session id is printed to stderr. When stdin is not a terminal and the last turn failed, `chat` exits non-zero. Every command accepts `--help`. Without `-m`, `--session` keeps the model that answered last.
 - `--wrapup` asks the model, on exit, to save what is worth keeping into `durable-memory/` (see "Durable memory").
 - `miniplayer` without arguments and with piped stdin is `miniplayer run`.
 
@@ -226,8 +226,9 @@ what the level does not allow is refused. MCP servers and image prompts are not 
 `read` recognizes PNG, JPEG, WebP, GIF and BMP by content. Images over 1600 pixels on their longest side
 are resized proportionally; smaller images are not enlarged. BMP is converted even when no resizing
 is needed. Previews use the smaller of PNG and JPEG for opaque images, and PNG for transparency.
-A preview is a still image, not an animation. JPEG previews honor EXIF orientation. The tool reports
-both display sizes so you can crop the original with `bash` and read the crop for more detail.
+A preview is a still image, not an animation. JPEG previews honor EXIF orientation. The tool always reports
+the image's display width and height (and both sizes when resized, so you can crop the original with `bash`
+and read the crop for more detail).
 If the preview cannot be made or is too large to attach, the original image rules and limits still apply.
 JPEG photos of up to 52 megapixels are resized. HEIC and AVIF cannot be attached: the model is told to convert them first.
 

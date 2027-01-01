@@ -29,7 +29,75 @@ Prompts and classification input default to stdin. Without -m, use the saved mod
 A model id is always <provider>/<model>. Export the provider's key; "miniplayer providers" shows which one.
 chat and acp can read, edit and write files and run commands. Permission levels: read-only, workspace, full (default).
 chat, acp and run also take --system <text> or --system-file <path>, which replaces the whole system prompt.
+Run "miniplayer <command> --help" for a command's options.
 `;
+
+const COMMAND_HELP = {
+  chat: `Usage: miniplayer chat [options]
+
+Interactive or scripted coding chat with built-in tools and stored sessions.
+
+Options:
+  -m, --model <id>            Model id (<provider>/<model>)
+  --session <id>              Continue a stored session
+  --permissions <level>       read-only, workspace, or full (default)
+  --no-tools                  Disable all tools
+  --system <text>             Replace the whole system prompt
+  --system-file <path>        Replace the whole system prompt from a file
+  --context-files             Load AGENTS.md / CLAUDE.md context files (default)
+  --no-context-files          Skip context files
+  --wrapup, --no-wrapup       Run or skip the wrap-up prompt on exit
+  -h, --help                  Show this help
+`,
+  run: `Usage: miniplayer run [options] [--] [prompt]
+
+Run one pure prompt (no tools, no context files) from arguments, --file, or stdin.
+
+Options:
+  -m, --model <id>            Model id (<provider>/<model>)
+  --file <path>               Read prompt from a file
+  --system <text>             Set the system prompt
+  --system-file <path>        Read the system prompt from a file
+  --session new|<id>          Store or continue a session
+  --json                      Output {"sessionId","text"} JSON (requires --session)
+  --wrapup, --no-wrapup       Run or skip the wrap-up prompt on exit
+  -h, --help                  Show this help
+`,
+  classify: `Usage: miniplayer classify [options]
+
+Classify text from --file or stdin into a JSON object (no tools, no context files).
+
+Options:
+  -m, --model <id>            Model id (<provider>/<model>)
+  --file <path>               Read classification input from a file
+  --system <text>             Replace the classification system prompt
+  --system-file <path>        Read the system prompt from a file
+  -h, --help                  Show this help
+`,
+  models: `Usage: miniplayer models [options]
+
+List catalog chat models or routed model ids.
+
+Options:
+  --routed                    List only routed <provider>/<model> ids and key status
+  --all                       Include blocked models (with --routed)
+  --source openrouter|litellm Filter by catalog source
+  --provider <name>           Filter by provider name
+  --max-input-price <number>  Maximum input price per 1M tokens
+  --json                      Output JSON
+  -h, --help                  Show this help
+`,
+  providers: `Usage: miniplayer providers [--json] [-h|--help]
+
+List routed providers and credential status (never key values).
+`,
+  sessions: `Usage: miniplayer sessions [--json] [-h|--help]
+
+List stored sessions for the current working directory.
+`,
+};
+
+const SIGNAL_EXIT = { SIGHUP: 129, SIGINT: 130, SIGTERM: 143 };
 
 export function formatToolTrace({ toolName, input }) {
   const args = Array.isArray(input?.args) ? input.args : [input?.command ?? input?.path].filter((value) => value !== undefined);
@@ -72,6 +140,8 @@ function parseRunArgs(args) {
     if (arg === '--') {
       prompt.push(...args.slice(index + 1));
       break;
+    } else if (arg === '--help' || arg === '-h') {
+      return { help: true };
     } else if (arg === '-m' || arg === '--model') {
       model = takeOption(args, index, arg);
       index += 1;
@@ -113,7 +183,9 @@ function parseChatArgs(args) {
   let tools;
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index];
-    if (arg === '-m' || arg === '--model') {
+    if (arg === '--help' || arg === '-h') {
+      return { help: true };
+    } else if (arg === '-m' || arg === '--model') {
       model = takeOption(args, index, arg);
       index += 1;
     } else if (arg === '--session') {
@@ -149,7 +221,9 @@ function parseModelsArgs(args) {
   const filters = {};
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index];
-    if (arg === '--source') {
+    if (arg === '--help' || arg === '-h') {
+      return { help: true };
+    } else if (arg === '--source') {
       filters.source = takeOption(args, index, arg);
       if (!['openrouter', 'litellm'].includes(filters.source)) {
         throw new MiniplayerError('--source must be openrouter or litellm');
@@ -185,7 +259,9 @@ function parseClassifyArgs(args) {
   let systemFile;
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index];
-    if (arg === '-m' || arg === '--model') {
+    if (arg === '--help' || arg === '-h') {
+      return { help: true };
+    } else if (arg === '-m' || arg === '--model') {
       model = takeOption(args, index, arg);
       index += 1;
     } else if (arg === '--file') {
@@ -274,6 +350,10 @@ async function wrapUp(agent, io, onEvent) {
 
 async function runCommand(args, io, runtime, preloadedPrompt) {
   const options = parseRunArgs(args);
+  if (options.help) {
+    io.stdout.write(COMMAND_HELP.run);
+    return 0;
+  }
   let rawPrompt;
   if (options.file) {
     try {
@@ -289,7 +369,26 @@ async function runCommand(args, io, runtime, preloadedPrompt) {
 
   const transcript = openTranscript(options.session, runtime);
   const agent = await createAgent(options, transcript, runtime, { bare: true });
-  const text = await agent.turn(prompt);
+  const controller = new AbortController();
+  let signalExit = 0;
+  const signalHandlers = Object.entries(SIGNAL_EXIT).map(([name, code]) => {
+    const handler = () => { signalExit ||= code; controller.abort(); };
+    process.on(name, handler);
+    return [name, handler];
+  });
+  let text;
+  try {
+    text = await agent.turn(prompt, { signal: controller.signal });
+  } catch (error) {
+    if (signalExit) {
+      io.stderr.write('turn cancelled\n');
+      if (options.session) io.stderr.write(`session: ${transcript.id}\n`);
+      return signalExit;
+    }
+    throw error;
+  } finally {
+    for (const [name, handler] of signalHandlers) process.removeListener(name, handler);
+  }
   if (options.json) io.stdout.write(`${JSON.stringify({ sessionId: transcript.id, text })}\n`);
   else io.stdout.write(text);
   if (options.session && !options.json) io.stderr.write(`session: ${transcript.id}\n`);
@@ -299,6 +398,10 @@ async function runCommand(args, io, runtime, preloadedPrompt) {
 
 async function chatCommand(args, io, runtime) {
   const options = parseChatArgs(args);
+  if (options.help) {
+    io.stdout.write(COMMAND_HELP.chat);
+    return 0;
+  }
   const transcript = openTranscript(options.session ?? 'new', runtime);
   const agent = await createAgent(options, transcript, runtime, {
     // Nobody is timing an interactive turn; Ctrl-C ends it.
@@ -312,6 +415,7 @@ async function chatCommand(args, io, runtime) {
 
   let currentController = null;
   let used = false;
+  let lastTurnFailed = false;
   const hasTTYOutput = Boolean(io.stdin?.isTTY && typeof io.stdout?.on === 'function');
   const rl = createInterface({
     input: io.stdin,
@@ -326,24 +430,34 @@ async function chatCommand(args, io, runtime) {
     }
   };
 
+  // A terminated session still stops its tools, records the turn as aborted, and reports its session id.
+  let signalExit = 0;
   const onSigInt = () => {
-    if (currentController) currentController.abort();
-    else rl.close();
+    if (!io.stdin?.isTTY) {
+      signalExit ||= SIGNAL_EXIT.SIGINT;
+      currentController?.abort();
+      rl.close();
+    } else if (currentController) {
+      currentController.abort();
+    } else {
+      rl.close();
+    }
   };
-  // A terminated session still stops its tools and records the turn as aborted.
-  let terminated = false;
-  const onTerminate = () => { terminated = true; currentController?.abort(); rl.close(); };
   const interruptSource = hasTTYOutput ? rl : process;
   interruptSource.on('SIGINT', onSigInt);
-  for (const name of ['SIGTERM', 'SIGHUP']) process.on(name, onTerminate);
+  const termHandlers = ['SIGTERM', 'SIGHUP'].map((name) => {
+    const handler = () => { signalExit ||= SIGNAL_EXIT[name]; currentController?.abort(); rl.close(); };
+    process.on(name, handler);
+    return [name, handler];
+  });
 
   const interruptible = async (work) => {
     currentController = new AbortController();
     try {
-      return await work(currentController.signal);
+      return { ok: true, value: await work(currentController.signal) };
     } catch (error) {
       io.stderr.write(currentController.signal.aborted ? 'turn cancelled\n' : `error: ${error.message}\n`);
-      return undefined;
+      return { ok: false };
     } finally { currentController = null; }
   };
 
@@ -351,7 +465,7 @@ async function chatCommand(args, io, runtime) {
     promptUser();
     for await (const rawLine of rl) {
       const line = rawLine.trim();
-      if (terminated || line === '/exit') break;
+      if (signalExit || line === '/exit') break;
       if (line === '/help') {
         io.stdout.write(
           'Commands:\n'
@@ -360,25 +474,30 @@ async function chatCommand(args, io, runtime) {
           + '  /help     Show this help\n',
         );
       } else if (line === '/compact') {
-        if (await interruptible((signal) => agent.compactNow({ signal })) === false) io.stderr.write('nothing to compact\n');
+        const compacted = await interruptible((signal) => agent.compactNow({ signal }));
+        if (compacted.ok && compacted.value === false) io.stderr.write('nothing to compact\n');
       } else if (line) {
         used = true;
-        await interruptible((signal) => agent.turn(line, { signal, onEvent }));
+        const outcome = await interruptible((signal) => agent.turn(line, { signal, onEvent }));
+        lastTurnFailed = !outcome.ok;
       }
       promptUser();
     }
   } finally {
     interruptSource.removeListener('SIGINT', onSigInt);
-    for (const name of ['SIGTERM', 'SIGHUP']) process.removeListener(name, onTerminate);
+    for (const [name, handler] of termHandlers) process.removeListener(name, handler);
     rl.close();
   }
 
-  if (terminated) return 143;
-  if (used && (options.wrapUp ?? agent.config.wrapUp ?? agent.config.durableMemory)) {
+  if (signalExit) {
+    if (used) io.stderr.write(`session: ${transcript.id}\n`);
+    return signalExit;
+  }
+  if (used && !lastTurnFailed && (options.wrapUp ?? agent.config.wrapUp ?? agent.config.durableMemory)) {
     await wrapUp(agent, io, (event) => { if (event.type === 'tool_call' || event.type === 'usage') onEvent(event); });
   }
   if (used) io.stderr.write(`session: ${transcript.id}\n`);
-  return 0;
+  return !io.stdin?.isTTY && lastTurnFailed ? 1 : 0;
 }
 
 /** Whether a key env var is set right now: yes / no, or keyless. Never the value. */
@@ -393,6 +512,10 @@ function byText(key) {
 
 async function modelsCommand(args, io, runtime) {
   const filters = parseModelsArgs(args);
+  if (filters.help) {
+    io.stdout.write(COMMAND_HELP.models);
+    return 0;
+  }
   const records = await runtime.loadCatalog();
   if (filters.routed) {
     const hidden = filters.all ? null : blockedModelIds(records);
@@ -427,6 +550,10 @@ async function modelsCommand(args, io, runtime) {
 async function providersCommand(args, io, runtime) {
   let json = false;
   for (const arg of args) {
+    if (arg === '--help' || arg === '-h') {
+      io.stdout.write(COMMAND_HELP.providers);
+      return 0;
+    }
     if (arg === '--json') json = true;
     else throw new MiniplayerError(`Unknown option for providers: ${arg}`);
   }
@@ -460,10 +587,17 @@ async function providersCommand(args, io, runtime) {
 }
 
 function sessionsCommand(args, io, runtime) {
-  const unknown = args.find((arg) => arg !== '--json');
-  if (unknown) throw new MiniplayerError(`Unknown option for sessions: ${unknown}`);
+  let json = false;
+  for (const arg of args) {
+    if (arg === '--help' || arg === '-h') {
+      io.stdout.write(COMMAND_HELP.sessions);
+      return 0;
+    }
+    if (arg === '--json') json = true;
+    else throw new MiniplayerError(`Unknown option for sessions: ${arg}`);
+  }
   const sessions = listSessions({ directory: sessionsDirectory(runtime.env), cwd: process.cwd() });
-  if (args.length > 0) io.stdout.write(`${JSON.stringify(sessions)}\n`);
+  if (json) io.stdout.write(`${JSON.stringify(sessions)}\n`);
   else {
     const rows = sessions.map((s) => [s.id, s.time, s.model, s.messages, s.firstMessage.replace(/\s+/g, ' ').slice(0, 80)].map(formatCell).join('\t'));
     io.stdout.write(`${['id\ttime\tmodel\tmessages\tfirst_message', ...rows].join('\n')}\n`);
@@ -473,6 +607,10 @@ function sessionsCommand(args, io, runtime) {
 
 async function classifyCommand(args, io, runtime) {
   const options = parseClassifyArgs(args);
+  if (options.help) {
+    io.stdout.write(COMMAND_HELP.classify);
+    return 0;
+  }
   let responseText;
   if (options.file) {
     try {
