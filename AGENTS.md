@@ -62,8 +62,10 @@ Project knowledge lives in `durable-memory/`. Start at `durable-memory/index.md`
   provider passes through, except when lmprice supplies a blocked record. The catalog supplies both blocks and the default
   pool via `miniplayer.default` (`src/selection.js`); never hard-code a real model ID. Without `-m`, a saved session keeps its model rather than
   entering the default pool. Config `model`, `pool`, `poolOrdered` and `aliases` are ignored with a notice.
-- `llmproxy/<provider>/<model>` is handled before the catalog (`createProxyRecord`, `proxyRoute`): address from
-  `LLMPROXY_URL`, key from `LLMPROXY_KEY`, with fallbacks to `provider.llmproxy.baseURL` and `provider.llmproxy.apiKey`.
+- `llmproxy/<provider>/<model>` is handled before the catalog (`createProxyRecord`, `proxyRoute`): supported upstreams
+  are `openai`, `anthropic`, `ollama-cloud`, `deepseek`, `openrouter` and `gemini` (`/gemini/v1beta`, `google` SDK).
+  Address from `LLMPROXY_URL`, key from `LLMPROXY_KEY`, with fallbacks to `provider.llmproxy.baseURL` and
+  `provider.llmproxy.apiKey`.
   Never fall back to an upstream provider's own key, or use `LLMPROXY_KEY` for a direct provider. Environment keys and
   an installed local keyless model come first; config `apiKey` fallbacks count only when neither is present, and if there
   is still no direct candidate and both proxy settings are present, `catalogPool` routes the catalog's supported defaults
