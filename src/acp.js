@@ -161,6 +161,21 @@ export class AcpAgent {
   close() { for (const controller of this.active.values()) controller.abort(); }
 }
 
+export const ACP_HELP = `Usage: miniplayer acp [options]
+
+Serve Agent Client Protocol (ACP) JSON-RPC over stdin/stdout.
+
+Options:
+  -m, --model <id>            Model id (<provider>/<model>)
+  --permissions <level>       read-only, workspace, or full (default)
+  --no-tools                  Disable all tools
+  --system <text>             Replace the whole system prompt
+  --system-file <path>        Replace the whole system prompt from a file
+  --context-files             Load AGENTS.md / CLAUDE.md context files (default)
+  --no-context-files          Skip context files
+  -h, --help                  Show this help
+`;
+
 export async function serveAcp(args, io, runtime) {
   let model;
   let system;
@@ -170,6 +185,10 @@ export async function serveAcp(args, io, runtime) {
   let tools;
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
+    if (arg === '--help' || arg === '-h') {
+      io.stdout.write(ACP_HELP);
+      return 0;
+    }
     const value = () => {
       if (!args[i + 1] || args[i + 1].startsWith('-')) throw new Error(`Option ${arg} requires a value`);
       return args[++i];

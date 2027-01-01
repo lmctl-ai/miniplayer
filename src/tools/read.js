@@ -110,14 +110,17 @@ async function previewImage(bytes, mimeType, width, height) {
 }
 
 async function readImage(path, mimeType, shown) {
-  const note = `Read image file ${shown} [${mimeType}]`;
-  const attached = (text, data, mimeType) => ({ content: [{ type: 'text', text }, { type: 'image', data, mimeType }] });
-  const omitted = (why) => ({ content: [{ type: 'text', text: `${note}\n[Image omitted: ${why}]` }] });
+  const attached = (text, data, type) => ({ content: [{ type: 'text', text }, { type: 'image', data, mimeType: type }] });
+  const omitted = (note, why) => ({ content: [{ type: 'text', text: `${note}\n[Image omitted: ${why}]` }] });
   if (mimeType === 'image/heic' || mimeType === 'image/avif') {
-    return omitted('models do not take this format. Use bash to convert it to JPEG, for example with magick, heif-convert, ffmpeg or (macOS) sips, and read that.');
+    return omitted(`Read image file ${shown} [${mimeType}]`, 'models do not take this format. Use bash to convert it to JPEG, for example with magick, heif-convert, ffmpeg or (macOS) sips, and read that.');
   }
   const bytes = await readFile(path);
   const [width, height] = imageSize(bytes, mimeType) ?? [0, 0];
+  const swapped = mimeType === 'image/jpeg' && jpegOrientation(bytes) >= 5;
+  const [displayWidth, displayHeight] = swapped ? [height, width] : [width, height];
+  const dimensions = displayWidth > 0 && displayHeight > 0 ? `, ${displayWidth}x${displayHeight}` : '';
+  const note = `Read image file ${shown} [${mimeType}${dimensions}]`;
   const bmp = mimeType === 'image/bmp';
   const oversized = Math.max(width, height) > INLINE_IMAGE_SIDE;
   if (bmp || oversized) {
@@ -131,12 +134,12 @@ async function readImage(path, mimeType, shown) {
       return attached(`${note}\n[${change}]`, preview.data, preview.mimeType);
     }
   }
-  if (bmp) return omitted('could not be converted to a supported inline image format.');
+  if (bmp) return omitted(note, 'could not be converted to a supported inline image format.');
   if (Math.max(width, height) > MAX_IMAGE_SIDE || Math.ceil(width / 32) * Math.ceil(height / 32) > MAX_IMAGE_PATCHES) {
-    return omitted(`${width}x${height} pixels is too large for the model. Make a smaller copy or crop it, and read that.`);
+    return omitted(note, `${width}x${height} pixels is too large for the model. Make a smaller copy or crop it, and read that.`);
   }
   const data = bytes.toString('base64');
-  if (data.length > MAX_IMAGE_BASE64) return omitted(`larger than the ${formatSize(MAX_IMAGE_BASE64)} inline image size limit.`);
+  if (data.length > MAX_IMAGE_BASE64) return omitted(note, `larger than the ${formatSize(MAX_IMAGE_BASE64)} inline image size limit.`);
   return attached(note, data, mimeType);
 }
 

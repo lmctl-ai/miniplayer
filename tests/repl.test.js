@@ -100,17 +100,66 @@ test('the chat CLI runs bash commands with the expected session directory', (t) 
   assert.equal(readFileSync(join(cwd, 'shell-result'), 'utf8'), 'OK');
 });
 
-test('SIGTERM stops a running tool and records the turn', { skip: process.platform === 'win32' && 'Windows terminates the process without delivering a catchable SIGTERM', timeout: 15000 }, async (t) => {
-  const { cwd, home, env } = chat(t);
-  const { child } = spawnTestChild(t, [bin, 'chat', '-m', 'mock/Tools'], { cwd, env });
-  child.stdin.write(`${use(['bash', { command: '(sleep 1; touch survived) & echo up > started; sleep 30' }])}\n`);
-  while (!existsSync(join(cwd, 'started'))) await new Promise((resolve) => setTimeout(resolve, 20));
-  child.kill('SIGTERM');
-  const [code] = await once(child, 'exit');
-  assert.equal(code, 143);
-  assert.match(readSessions(home)[0].messages.at(-1).content[0].text, /Command aborted$/);
-  await new Promise((resolve) => setTimeout(resolve, 1200));
-  assert.equal(existsSync(join(cwd, 'survived')), false);
+test('SIGTERM and SIGINT stop a running tool, record the turn, and print the session id on stderr', { skip: process.platform === 'win32' && 'Windows terminates the process without delivering a catchable signal', timeout: 15000 }, async (t) => {
+  for (const [signal, expectedCode] of [['SIGTERM', 143], ['SIGINT', 130]]) {
+    const { cwd, home, env } = chat(t);
+    const { child } = spawnTestChild(t, [bin, 'chat', '-m', 'mock/Tools'], { cwd, env });
+    let stderr = '';
+    child.stderr.setEncoding('utf8').on('data', (chunk) => { stderr += chunk; });
+    child.stdin.write(`${use(['bash', { command: '(sleep 1; touch survived) & echo up > started; sleep 30' }])}\n`);
+    while (!existsSync(join(cwd, 'started'))) await new Promise((resolve) => setTimeout(resolve, 20));
+    child.kill(signal);
+    const [code] = await once(child, 'exit');
+    assert.equal(code, expectedCode, `${signal}: ${stderr}`);
+    const [stored] = readSessions(home);
+    assert.match(stored.messages.at(-1).content[0].text, /Command aborted$/);
+    assert.match(stderr, new RegExp(`^session: ${stored.header.id}$`, 'm'), `${signal}: ${stderr}`);
+    await new Promise((resolve) => setTimeout(resolve, 1200));
+    assert.equal(existsSync(join(cwd, 'survived')), false);
+  }
+});
+
+test('non-TTY chat exits 1 when the last turn fails (including 402 and 429) and 0 when recovered or interactive', async (t) => {
+  const record = routed('openai/test');
+  const runChat = (lines, { isTTY = false, generate }) => {
+    const io = scriptedIo(lines, { isTTY });
+    return main(['chat', '-m', 'openai/test', '--no-wrapup'], io, {
+      env: { MINIPLAYER_HOME: tempDir(t), OPENAI_API_KEY: 'fixture' },
+      loadConfig: async () => ({ contextFiles: false }),
+      loadCatalog: async () => [record],
+      generate,
+    }).then((code) => ({ code, ...io.output() }));
+  };
+
+  for (const [label, statusCode, message] of [
+    ['402', 402, 'budget exhausted'],
+    ['429', 429, 'rate limit exceeded'],
+    ['error', undefined, 'upstream broke'],
+  ]) {
+    const res = await runChat(['first', '/help', '/exit'], {
+      generate: async () => { throw Object.assign(new Error(message), statusCode ? { statusCode } : {}); },
+    });
+    assert.equal(res.code, 1, label);
+    assert.match(res.stderr, new RegExp(`error: ${message}`));
+    assert.match(res.stderr, /^session: [0-9a-f-]+$/m, label);
+  }
+
+  let calls = 0;
+  const recovered = await runChat(['first', 'second'], {
+    generate: async () => {
+      calls += 1;
+      if (calls === 1) throw new Error('transient');
+      return 'ok';
+    },
+  });
+  assert.equal(recovered.code, 0);
+  assert.equal(recovered.stdout, 'ok\n');
+
+  const interactive = await runChat(['first', '/exit'], {
+    isTTY: true,
+    generate: async () => { throw Object.assign(new Error('budget exhausted'), { statusCode: 402 }); },
+  });
+  assert.equal(interactive.code, 0);
 });
 
 test('REPL chat loop processes user messages, /help, and /exit with wrap-up', async () => {

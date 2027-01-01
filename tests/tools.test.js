@@ -82,7 +82,7 @@ test('read: large PNG, JPEG, WebP and GIF files get a 1600px preview', async (t)
     if (ext === 'png') {
       file('at-limit.png', Buffer.from(image.data, 'base64'));
       assert.deepEqual((await run('read', { path: 'at-limit.png' })).content, [
-        { type: 'text', text: 'Read image file at-limit.png [image/png]' }, image,
+        { type: 'text', text: 'Read image file at-limit.png [image/png, 1600x13]' }, image,
       ]);
     }
   }
@@ -173,9 +173,22 @@ test('read: all JPEG EXIF orientations are baked into previews, but small origin
   assert.match((await run('read', { path: 'broken-exif.jpg' })).content[0].text, /Resized from 2000x40 to 1600x32/);
   const small = withOrientation(quad(80), 6, true);
   file('small.jpg', small);
-  assert.deepEqual((await run('read', { path: 'small.jpg' })).content[1], {
+  const smallRead = await run('read', { path: 'small.jpg' });
+  assert.equal(smallRead.content[0].text, 'Read image file small.jpg [image/jpeg, 40x80]');
+  assert.deepEqual(smallRead.content[1], {
     type: 'image', mimeType: 'image/jpeg', data: small.toString('base64'),
   });
+});
+
+test('read: unresized PNG, GIF and WebP images report their width and height', async (t) => {
+  const { run, file } = setup(t);
+  const u16 = (...values) => Buffer.concat(values.map((value) => { const b = Buffer.alloc(2); b.writeUInt16BE(value); return b; }));
+  file('table.png', Buffer.concat([Buffer.from('\x89PNG\r\n\x1a\n\0\0\0\rIHDR', 'latin1'), u16(0, 640, 0, 480), Buffer.alloc(9)]));
+  file('icon.gif', Buffer.concat([Buffer.from('GIF89a'), u16(320, 200).swap16()]));
+  file('pic.webp', Buffer.concat([Buffer.from('RIFF\0\0\0\0WEBPVP8X\x0a\0\0\0\0\0\0\0', 'latin1'), Buffer.from([0x7f, 0x02, 0, 0xdf, 0x01, 0])]));
+  assert.equal((await run('read', { path: 'table.png' })).content[0].text, 'Read image file table.png [image/png, 640x480]');
+  assert.equal((await run('read', { path: 'icon.gif' })).content[0].text, 'Read image file icon.gif [image/gif, 320x200]');
+  assert.equal((await run('read', { path: 'pic.webp' })).content[0].text, 'Read image file pic.webp [image/webp, 640x480]');
 });
 
 test('read: portrait and small BMP files convert without upscaling', async (t) => {
