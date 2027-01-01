@@ -25,6 +25,7 @@ export const HELP = `Usage:
   miniplayer --version
   miniplayer --help
 
+Without a command name, a terminal starts chat; piped input is run (no tools), with -m too.
 Prompts and classification input default to stdin. Without -m, use the saved model or choose from the current catalog.
 A model id is always <provider>/<model>. Export the provider's key; "miniplayer providers" shows which one.
 chat and acp can read, edit and write files and run commands. Permission levels: read-only, workspace, full (default).
@@ -669,8 +670,10 @@ export async function execute(args, io, dependencies = {}) {
     return 0;
   }
 
-  // "miniplayer -m ..." is chat, as the usage says.
-  if (CHAT_OPTIONS.includes(args[0])) return chatCommand(args, io, runtime);
+  // Options without a command name: chat on a terminal, the tool-free run when input is piped.
+  if (CHAT_OPTIONS.includes(args[0])) {
+    return io.stdin?.isTTY ? chatCommand(args, io, runtime) : runCommand(args, io, runtime);
+  }
 
   const [command, ...commandArgs] = args;
   if (command === 'chat') return chatCommand(commandArgs, io, runtime);

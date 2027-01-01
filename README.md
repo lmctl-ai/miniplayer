@@ -172,7 +172,7 @@ miniplayer chat -m ollama/qwen2.5:14b --no-tools --no-context-files
 - `Ctrl-C` cancels a running turn, including its commands; at the prompt it leaves (when stdin is not a terminal, `SIGINT` stops the run like `SIGTERM`).
 - On exit (including `SIGTERM` or `SIGINT`), the session id is printed to stderr. When stdin is not a terminal and the last turn failed, `chat` exits non-zero. Every command accepts `--help`. Without `-m`, `--session` keeps the model that answered last.
 - `--wrapup` asks the model, on exit, to save what is worth keeping into `durable-memory/` (see "Durable memory").
-- `miniplayer` without arguments and with piped stdin is `miniplayer run`.
+- Without a command name, piped input is `miniplayer run` (no tools), with `-m` too; only a terminal starts `chat`.
 
 ### 2. Pure one-shot prompt (`miniplayer run`)
 
